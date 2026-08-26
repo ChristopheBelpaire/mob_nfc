@@ -14,6 +14,7 @@ defmodule MobNfc.DemoScreen do
        status: status_for_availability(),
        records: [],
        tag_id: nil,
+       tech: [],
        polling: :both
      )}
   end
@@ -78,7 +79,14 @@ defmodule MobNfc.DemoScreen do
   defp polling_for(one), do: [one]
 
   defp tag_text(%{tag_id: nil}), do: "No tag read yet"
-  defp tag_text(%{tag_id: id}), do: "UID: #{Base.encode16(id)}"
+
+  # The tech list is the single most useful thing on screen when a tag will not
+  # read: it says what the tag actually IS, which is often not what the label on
+  # the bag says. A tag reporting "MiFare, ISO14443" will never be found by a
+  # session polling ISO 15693, however long you hold it there.
+  defp tag_text(%{tag_id: id, tech: tech}) do
+    "UID: #{Base.encode16(id)}  ·  #{Enum.join(tech, ", ")}"
+  end
 
   defp record_rows(records) do
     for {value, index} <- Enum.with_index(records) do
@@ -103,7 +111,7 @@ defmodule MobNfc.DemoScreen do
        message: "Hold your phone near the tag",
        polling: polling_for(socket.assigns.polling)
      )
-     |> Mob.Socket.assign(status: "Waiting for a tag…", records: [], tag_id: nil)}
+     |> Mob.Socket.assign(status: "Waiting for a tag…", records: [], tag_id: nil, tech: [])}
   end
 
   def handle_info({:tap, :poll_iso14443}, socket),
@@ -115,9 +123,9 @@ defmodule MobNfc.DemoScreen do
   def handle_info({:tap, :poll_both}, socket),
     do: {:noreply, Mob.Socket.assign(socket, :polling, :both)}
 
-  def handle_info({:nfc, :tag, %{id: id, ndef: ndef}}, socket) do
+  def handle_info({:nfc, :tag, %{id: id, tech: tech, ndef: ndef}}, socket) do
     {status, records} = decode_ndef(ndef)
-    {:noreply, Mob.Socket.assign(socket, tag_id: id, status: status, records: records)}
+    {:noreply, Mob.Socket.assign(socket, tag_id: id, tech: tech, status: status, records: records)}
   end
 
   def handle_info({:nfc, :error, %{reason: reason, message: message}}, socket) do

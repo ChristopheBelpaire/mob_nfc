@@ -55,6 +55,15 @@ defmodule MobNfc.DemoScreenTest do
     assert_renderable(view)
   end
 
+  test "shows which technologies the tag reports" do
+    view =
+      MobNfc.DemoScreen
+      |> mount_screen()
+      |> render_info(tag_message([Ndef.uri_record("https://mob.dev")]))
+
+    assert text(view) =~ "NfcA, Ndef"
+  end
+
   test "shows the tag UID in hex" do
     view =
       MobNfc.DemoScreen
