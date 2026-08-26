@@ -14,8 +14,7 @@ defmodule MobNfc.DemoScreen do
        status: status_for_availability(),
        records: [],
        tag_id: nil,
-       tech: [],
-       polling: :both
+       tech: []
      )}
   end
 
@@ -41,44 +40,11 @@ defmodule MobNfc.DemoScreen do
         <Spacer size={8} />
         {record_rows(assigns.records)}
         <Spacer size={16} />
-        <Text text="Poll" text_size={:sm} text_color={:muted} padding={4} />
-        <Spacer size={8} />
-        <Row fill_width={true}>
-          {polling_tab("ISO 14443", :iso14443, assigns.polling)}
-          <Spacer size={8} />
-          {polling_tab("ISO 15693", :iso15693, assigns.polling)}
-          <Spacer size={8} />
-          {polling_tab("Both", :both, assigns.polling)}
-        </Row>
-        <Spacer size={8} />
-        <Text text={polling_hint(assigns.polling)} text_size={:sm} text_color={:muted} padding={4} />
-        <Spacer size={16} />
         <Button text="Scan tag" background={:primary} text_color={:on_primary} padding={:space_md} fill_width={true} on_tap={tap_scan} />
       </Column>
     </Scroll>
     """
   end
-
-  defp polling_tab(label, key, active) do
-    {bg, fg} = if key == active, do: {:primary, :on_primary}, else: {:surface, :on_surface}
-    tap = {self(), :"poll_#{key}"}
-
-    ~MOB(<Button text={label} background={bg} text_color={fg} text_size={:sm} padding={:space_sm} weight={1} on_tap={tap} />)
-  end
-
-  # Said out loud because a control that silently does nothing is worse than no
-  # control: this screen only runs :ndef sessions, and on iOS those are
-  # NFCNDEFReaderSession, whose discovery iOS schedules itself.
-  defp polling_hint(:both), do: "Android: alternates between both · iOS: ignored in NDEF mode"
-
-  defp polling_hint(_one), do: "Android: this one only, fastest · iOS: ignored in NDEF mode"
-
-  # The reader round-robins across the technologies it polls. ISO 15693 couples
-  # more weakly than ISO 14443 to begin with, so sharing the duty cycle can be
-  # the difference between a tag that reads instantly and one that barely reads
-  # at all — hence a selector here rather than a fixed list.
-  defp polling_for(:both), do: [:iso14443, :iso15693]
-  defp polling_for(one), do: [one]
 
   defp tag_text(%{tag_id: nil}), do: "No tag read yet"
 
@@ -108,22 +74,9 @@ defmodule MobNfc.DemoScreen do
   def handle_info({:tap, :scan}, socket) do
     {:noreply,
      socket
-     |> MobNfc.start_session(
-       mode: :ndef,
-       message: "Hold your phone near the tag",
-       polling: polling_for(socket.assigns.polling)
-     )
+     |> MobNfc.start_session(mode: :ndef, message: "Hold your phone near the tag")
      |> Mob.Socket.assign(status: "Waiting for a tag…", records: [], tag_id: nil, tech: [])}
   end
-
-  def handle_info({:tap, :poll_iso14443}, socket),
-    do: {:noreply, Mob.Socket.assign(socket, :polling, :iso14443)}
-
-  def handle_info({:tap, :poll_iso15693}, socket),
-    do: {:noreply, Mob.Socket.assign(socket, :polling, :iso15693)}
-
-  def handle_info({:tap, :poll_both}, socket),
-    do: {:noreply, Mob.Socket.assign(socket, :polling, :both)}
 
   def handle_info({:nfc, :tag, %{id: id, tech: tech, ndef: ndef}}, socket) do
     {status, records} = decode_ndef(ndef)

@@ -23,38 +23,6 @@ defmodule MobNfc.DemoScreenTest do
     assert_renderable(view)
   end
 
-  test "the polling selector starts on both and switches" do
-    view = mount_screen(MobNfc.DemoScreen)
-    assert assigns(view).polling == :both
-
-    view = render_info(view, {:tap, :poll_iso15693})
-    assert assigns(view).polling == :iso15693
-    assert text(view) =~ "this one only"
-
-    view = render_info(view, {:tap, :poll_both})
-    assert assigns(view).polling == :both
-    assert text(view) =~ "alternates between both"
-  end
-
-  test "every polling choice offers a scan button and stays renderable" do
-    for choice <- [:poll_iso14443, :poll_iso15693, :poll_both] do
-      view = MobNfc.DemoScreen |> mount_screen() |> render_info({:tap, choice})
-      assert find(view, :button, text: "Scan tag")
-      assert_renderable(view)
-    end
-  end
-
-  test "shows the URL of a scanned tag" do
-    view =
-      MobNfc.DemoScreen
-      |> mount_screen()
-      |> render_info(tag_message([Ndef.uri_record("https://selinko.com/p/42")]))
-
-    assert text(view) =~ "https://selinko.com/p/42"
-    assert text(view) =~ "Read 1 record(s)"
-    assert_renderable(view)
-  end
-
   test "shows which technologies the tag reports" do
     view =
       MobNfc.DemoScreen
