@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Poll ISO 14443 only by default, configurable via `start_session(socket,
+  polling: [...])`. The reader round-robins across the technologies it polls,
+  so the previous ISO 14443 + ISO 15693 pair halved how often an NFC-A tag was
+  looked for — and NTAG, MIFARE and DESFire all speak ISO 14443.
+- iOS: a failed connect or read now calls `restartPolling` (three times) and
+  keeps the scan sheet up, instead of ending the session. A hand shifting a
+  millimetre drops the field constantly; making that restart the whole flow was
+  most of what "reads badly" meant.
+- iOS: query the NDEF status before reading, so a tag with no NDEF structure is
+  reported as such immediately rather than spending the retry budget on it.
+- Android: raise the reader presence-check delay to 500 ms, so brief field
+  drops are not read as the tag being removed.
+
 - `MobNfc.available?/0` no longer raises on a build with no native layer
   linked. The Erlang stub tolerates a failed NIF load so the module stays
   loadable, which meant every call raised `:nif_not_loaded` instead — including

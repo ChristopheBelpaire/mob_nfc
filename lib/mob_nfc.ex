@@ -71,6 +71,13 @@ defmodule MobNfc do
 
   @default_message "Hold your phone near the NFC tag"
 
+  # ISO 14443 alone by default. The reader hardware round-robins across the
+  # technologies it is asked to poll, so every extra one makes each ISO 14443
+  # cycle less frequent and detection measurably slower — and ISO 14443 is what
+  # NTAG, MIFARE and DESFire all speak. Ask for more only when you have tags
+  # that need it.
+  @default_polling [:iso14443]
+
   @doc """
   Whether NFC can be used right now.
 
@@ -101,6 +108,17 @@ defmodule MobNfc do
       (default `20_000`, `0` to never time out). iOS caps a session at 60 s
       regardless.
 
+    * `:polling` — which NFC technologies to poll, as a list. Defaults to
+      `[:iso14443]` — NFC-A/B, which covers NTAG, MIFARE and DESFire. Add
+      `:iso15693` for vicinity tags or `:iso18092` for FeliCa. Each extra
+      technology slows detection, because the reader alternates between them.
+
+      `:iso18092` additionally requires
+      `com.apple.developer.nfc.readersession.felica.systemcodes` in the host's
+      `Info.plist` with at least one entry — iOS invalidates the session
+      before it starts polling if the key is missing, so the scan sheet never
+      appears at all.
+
   Returns the socket immediately. Only one session is active at a time —
   starting a second replaces the first.
   """
@@ -119,7 +137,8 @@ defmodule MobNfc do
     %{
       "mode" => opts |> Keyword.get(:mode, :ndef) |> to_string(),
       "message" => Keyword.get(opts, :message, @default_message),
-      "timeout_ms" => Keyword.get(opts, :timeout_ms, 20_000)
+      "timeout_ms" => Keyword.get(opts, :timeout_ms, 20_000),
+      "polling" => opts |> Keyword.get(:polling, @default_polling) |> Enum.map(&to_string/1)
     }
   end
 

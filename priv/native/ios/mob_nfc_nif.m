@@ -137,7 +137,16 @@ static NSData *nfc_encode_ndef(NFCNDEFMessage *message) {
 @interface MobNfcDelegate : NSObject <NFCTagReaderSessionDelegate>
 @property(nonatomic) ErlNifPid pid;
 @property(nonatomic, copy) NSString *mode;
+/* Connecting to a tag fails constantly in normal use — a hand shifts a
+ * millimetre and the field drops. Ending the session on the first such failure
+ * closes the scan sheet and makes the user start over; restartPolling keeps
+ * the sheet up and lets them simply present the tag again. Bounded so a tag
+ * that genuinely cannot be read still reports an error instead of looping
+ * until the 60 s system timeout. */
+@property(nonatomic) NSInteger retriesLeft;
 @end
+
+static const NSInteger kMobNfcMaxRetries = 3;
 
 API_AVAILABLE(ios(13.0))
 static NFCTagReaderSession *g_session = nil;
@@ -155,6 +164,25 @@ static dispatch_queue_t mob_nfc_queue(void) {
       q = dispatch_queue_create("dev.mob.nfc", DISPATCH_QUEUE_SERIAL);
     });
     return q;
+}
+
+/* Maps the :polling list from Elixir onto CoreNFC's mask. An empty or
+ * unrecognised list falls back to ISO 14443 rather than to zero, which would
+ * make the session initialiser throw. */
+API_AVAILABLE(ios(13.0))
+static NFCPollingOption nfc_polling_option(NSArray *names) {
+    NFCPollingOption option = 0;
+    for (id name in names) {
+        if (![name isKindOfClass:[NSString class]])
+            continue;
+        if ([name isEqualToString:@"iso14443"])
+            option |= NFCPollingISO14443;
+        else if ([name isEqualToString:@"iso15693"])
+            option |= NFCPollingISO15693;
+        else if ([name isEqualToString:@"iso18092"])
+            option |= NFCPollingISO18092;
+    }
+    return option == 0 ? NFCPollingISO14443 : option;
 }
 
 API_AVAILABLE(ios(13.0))
@@ -240,14 +268,14 @@ static void nfc_teardown(NSString *invalidate_message) {
     }
     ErlNifPid pid = self.pid;
     BOOL ndef_mode = [self.mode isEqualToString:@"ndef"];
+    __weak MobNfcDelegate *weak_self = self;
 
     [session connectToTag:tag
         completionHandler:^(NSError *_Nullable error) {
           if (error) {
-              nfc_send_error(pid, "tag_lost", error.localizedDescription);
-              dispatch_async(mob_nfc_queue(), ^{
-                nfc_teardown(@"Could not connect to tag");
-              });
+              [weak_self retryOrFail:session
+                              reason:"tag_lost"
+                             message:error.localizedDescription];
               return;
           }
 
@@ -263,17 +291,65 @@ static void nfc_teardown(NSString *invalidate_message) {
           }
 
           id<NFCNDEFTag> ndef_tag = (id<NFCNDEFTag>)tag;
-          [ndef_tag readNDEFWithCompletionHandler:^(NFCNDEFMessage *_Nullable message,
-                                                    NSError *_Nullable read_error) {
-            /* An unformatted tag fails the read; the caller still gets its id
-             * and tech list with ndef: nil, matching the Android bridge. */
-            NSData *bytes = read_error ? nil : nfc_encode_ndef(message);
-            nfc_send_tag(pid, identifier, tech, bytes);
-            dispatch_async(mob_nfc_queue(), ^{
-              nfc_teardown(nil);
-            });
+          /* Ask before reading. A tag with no NDEF structure at all answers
+           * NotSupported here, which is an answer — not a failure worth
+           * retrying. Going straight to readNDEF would make that case
+           * indistinguishable from a tag that slipped out of the field, and
+           * retrying it would burn the whole retry budget on a tag that will
+           * never have anything to give. */
+          [ndef_tag queryNDEFStatusWithCompletionHandler:^(NFCNDEFStatus status,
+                                                           NSUInteger capacity,
+                                                           NSError *_Nullable status_error) {
+            (void)capacity;
+            if (status_error) {
+                [weak_self retryOrFail:session
+                                reason:"tag_lost"
+                               message:status_error.localizedDescription];
+                return;
+            }
+            if (status == NFCNDEFStatusNotSupported) {
+                nfc_send_tag(pid, identifier, tech, nil);
+                dispatch_async(mob_nfc_queue(), ^{
+                  nfc_teardown(nil);
+                });
+                return;
+            }
+
+            [ndef_tag readNDEFWithCompletionHandler:^(NFCNDEFMessage *_Nullable message,
+                                                      NSError *_Nullable read_error) {
+              /* The tag says it holds NDEF, so a read failure here really is a
+               * lost field — worth another try. A formatted but empty tag
+               * reports zero-length rather than failing, and lands on the
+               * ndef: nil path below. */
+              if (read_error && read_error.code != NFCNdefReaderSessionErrorZeroLengthMessage) {
+                  [weak_self retryOrFail:session
+                                  reason:"tag_lost"
+                                 message:read_error.localizedDescription];
+                  return;
+              }
+              nfc_send_tag(pid, identifier, tech, read_error ? nil : nfc_encode_ndef(message));
+              dispatch_async(mob_nfc_queue(), ^{
+                nfc_teardown(nil);
+              });
+            }];
           }];
         }];
+}
+
+/* Keep the scan sheet up and poll again, until the budget runs out. */
+- (void)retryOrFail:(NFCTagReaderSession *)session
+             reason:(const char *)reason
+            message:(NSString *)message {
+    if (self.retriesLeft > 0) {
+        self.retriesLeft--;
+        session.alertMessage = @"Hold the tag still against the top of the phone";
+        [session restartPolling];
+        return;
+    }
+    nfc_send_error(self.pid, reason, message);
+    dispatch_async(mob_nfc_queue(), ^{
+      nfc_teardown(@"Could not read the tag");
+    });
 }
 
 @end
@@ -307,6 +383,7 @@ static ERL_NIF_TERM nif_nfc_start_session(ErlNifEnv *env, int argc, const ERL_NI
     NSString *mode = opts[@"mode"] ?: @"ndef";
     NSString *message = opts[@"message"] ?: @"";
     double timeout_ms = [opts[@"timeout_ms"] doubleValue];
+    NSArray *polling = opts[@"polling"];
 
     if (@available(iOS 13.0, *)) {
         if (!NFCTagReaderSession.readingAvailable) {
@@ -320,17 +397,18 @@ static ERL_NIF_TERM nif_nfc_start_session(ErlNifEnv *env, int argc, const ERL_NI
           MobNfcDelegate *delegate = [[MobNfcDelegate alloc] init];
           delegate.pid = pid;
           delegate.mode = mode;
-          /* ISO14443 covers MIFARE and ISO 7816 applets; ISO15693 adds vicinity
-           * tags for free. NFCPollingISO18092 (FeliCa) is deliberately NOT
-           * requested: nfcd rejects a session that polls it unless Info.plist
-           * carries com.apple.developer.nfc.readersession.felica.systemcodes
-           * with at least one entry, and it invalidates the session at once —
-           * so asking for FeliCa "just in case" stops the scan sheet from ever
-           * appearing. Add that key and this flag together, or neither. */
-          NFCTagReaderSession *session = [[NFCTagReaderSession alloc]
-              initWithPollingOption:NFCPollingISO14443 | NFCPollingISO15693
-                           delegate:delegate
-                              queue:nil];
+          delegate.retriesLeft = kMobNfcMaxRetries;
+          /* Caller-chosen, defaulting to ISO 14443 alone (see MobNfc's
+           * :polling doc): the reader round-robins across the technologies it
+           * polls, so every extra one slows detection. NFCPollingISO18092
+           * (FeliCa) additionally needs
+           * com.apple.developer.nfc.readersession.felica.systemcodes in
+           * Info.plist — without it nfcd invalidates the session before it
+           * starts polling and the scan sheet never appears. */
+          NFCTagReaderSession *session =
+              [[NFCTagReaderSession alloc] initWithPollingOption:nfc_polling_option(polling)
+                                                        delegate:delegate
+                                                           queue:nil];
           if (!session) {
               nfc_send_error(pid, "unavailable", @"could not create an NFC reader session");
               return;

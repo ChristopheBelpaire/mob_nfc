@@ -130,7 +130,20 @@ from what is here.
 ```
 
 `reason` is one of `:unavailable`, `:disabled`, `:timeout`, `:no_tag`,
-`:tag_lost`, `:unsupported_tag`, `:badarg`.
+`:tag_lost`, `:unsupported_tag`, `:session_invalidated`, `:badarg`.
+
+### Detection speed
+
+`start_session/2` polls ISO 14443 only by default. The reader alternates
+between the technologies it is asked to poll, so each extra one makes an
+NFC-A tag take measurably longer to spot. Add `polling: [:iso14443,
+:iso15693]` only if you actually have vicinity tags.
+
+`:iso18092` (FeliCa) also needs
+`com.apple.developer.nfc.readersession.felica.systemcodes` in the host's
+`Info.plist`, with at least one entry. Without it iOS invalidates the session
+before it starts polling and the scan sheet never appears — asking for FeliCa
+speculatively breaks every scan.
 
 ## Limits
 

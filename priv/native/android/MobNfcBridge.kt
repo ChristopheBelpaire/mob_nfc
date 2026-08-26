@@ -130,20 +130,42 @@ object MobNfcBridge : io.mob.plugin.MobActivityAware {
         sessionMode = opts.optString("mode", "ndef")
         val timeoutMs = opts.optLong("timeout_ms", 20_000L)
 
-        var flags =
-            NfcAdapter.FLAG_READER_NFC_A or
-                NfcAdapter.FLAG_READER_NFC_B or
-                NfcAdapter.FLAG_READER_NFC_F or
-                NfcAdapter.FLAG_READER_NFC_V or
-                NfcAdapter.FLAG_READER_NO_PLATFORM_SOUNDS
+        var flags = pollingFlags(opts) or NfcAdapter.FLAG_READER_NO_PLATFORM_SOUNDS
         // In :tag mode the platform's NDEF probe costs a round trip we never
         // use — we connect IsoDep ourselves the moment the tag appears.
         if (sessionMode == "tag") flags = flags or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK
 
+        // The reader checks the tag is still there every 125 ms by default, and
+        // treats one missed check as a removal. A hand holding a phone against a
+        // tag drops the field far more often than that, which shows up as a tag
+        // that "won't read". A longer window rides over the jitter; the cost is
+        // only that an actual removal is noticed later.
+        val extras = Bundle().apply { putInt(NfcAdapter.EXTRA_READER_PRESENCE_CHECK_DELAY, 500) }
+
         mainHandler.post {
-            adapter.enableReaderMode(activity, ::onTagDiscovered, flags, Bundle())
+            adapter.enableReaderMode(activity, ::onTagDiscovered, flags, extras)
         }
         armTimeout(timeoutMs)
+    }
+
+    // Mirrors MobNfc's :polling option. Defaults to ISO 14443 (NFC-A/B) alone:
+    // the controller round-robins across the technologies it polls, so each
+    // extra one makes an NFC-A tag take longer to spot, and NFC-A/B is what
+    // NTAG, MIFARE and DESFire all speak.
+    private fun pollingFlags(opts: JSONObject): Int {
+        val names = opts.optJSONArray("polling")
+        var flags = 0
+        for (i in 0 until (names?.length() ?: 0)) {
+            flags =
+                flags or
+                when (names?.optString(i)) {
+                    "iso14443" -> NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_NFC_B
+                    "iso15693" -> NfcAdapter.FLAG_READER_NFC_V
+                    "iso18092" -> NfcAdapter.FLAG_READER_NFC_F
+                    else -> 0
+                }
+        }
+        return if (flags == 0) NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_NFC_B else flags
     }
 
     @JvmStatic
