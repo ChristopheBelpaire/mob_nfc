@@ -210,14 +210,24 @@ static void nfc_teardown(NSString *invalidate_message) {
     didInvalidateWithError:(NSError *)error {
     (void)session;
     ErlNifPid pid = self.pid;
+    /* Every session ending comes through here — a user cancel, the 60 s
+     * expiry, AND a configuration the OS refuses (a polling option whose
+     * Info.plist key is missing invalidates the session before the scan sheet
+     * even appears). Reporting all of them as a bare session_closed hides that
+     * last kind completely: the caller sits waiting for a tag that the OS
+     * never started looking for. So only the two ordinary endings are silent;
+     * anything else reports an error first. */
+    BOOL ordinary = [error.domain isEqualToString:NFCErrorDomain] &&
+                    (error.code == NFCReaderSessionInvalidationErrorUserCanceled ||
+                     error.code == NFCReaderSessionInvalidationErrorSessionTimeout ||
+                     error.code == NFCReaderSessionInvalidationErrorFirstNDEFTagRead);
+    if (error && !ordinary)
+        nfc_send_error(pid, "session_invalidated", error.localizedDescription);
+
     dispatch_async(mob_nfc_queue(), ^{
       g_tag = nil;
       g_session = nil;
       g_delegate = nil;
-      /* A user cancel and a 60 s expiry both arrive here. Neither is a fault
-       * the caller can act on differently from "the session ended", so both
-       * report session_closed; a genuine read failure has already sent its own
-       * {:nfc, :error, _} before invalidating. */
       nfc_send_closed(pid);
     });
 }
@@ -310,11 +320,15 @@ static ERL_NIF_TERM nif_nfc_start_session(ErlNifEnv *env, int argc, const ERL_NI
           MobNfcDelegate *delegate = [[MobNfcDelegate alloc] init];
           delegate.pid = pid;
           delegate.mode = mode;
-          /* .iso14443 covers MIFARE and ISO 7816 applets; the other two make
-           * the same session work for FeliCa and vicinity tags at no cost. */
+          /* ISO14443 covers MIFARE and ISO 7816 applets; ISO15693 adds vicinity
+           * tags for free. NFCPollingISO18092 (FeliCa) is deliberately NOT
+           * requested: nfcd rejects a session that polls it unless Info.plist
+           * carries com.apple.developer.nfc.readersession.felica.systemcodes
+           * with at least one entry, and it invalidates the session at once —
+           * so asking for FeliCa "just in case" stops the scan sheet from ever
+           * appearing. Add that key and this flag together, or neither. */
           NFCTagReaderSession *session = [[NFCTagReaderSession alloc]
-              initWithPollingOption:NFCPollingISO14443 | NFCPollingISO18092 |
-                                    NFCPollingISO15693
+              initWithPollingOption:NFCPollingISO14443 | NFCPollingISO15693
                            delegate:delegate
                               queue:nil];
           if (!session) {

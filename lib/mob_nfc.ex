@@ -21,6 +21,11 @@ defmodule MobNfc do
       handle_info({:nfc, :error, %{reason: atom, message: binary}}, socket)
       handle_info({:nfc, :session_closed}, socket)
 
+  `:session_closed` arrives whenever a session ends, including after a
+  successful read. A session that ends without ever starting to poll — iOS
+  refuses a polling option whose `Info.plist` key is missing — reports
+  `{:nfc, :error, %{reason: :session_invalidated}}` first.
+
   ## Reading a tag
 
       def handle_info({:tap, :scan}, socket) do

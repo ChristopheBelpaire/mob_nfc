@@ -74,8 +74,15 @@ defmodule MobNfc.DemoScreen do
     {:noreply, Mob.Socket.assign(socket, status: "#{reason}: #{message}")}
   end
 
+  # A session can close with nothing read — the user dismissed the sheet, or it
+  # timed out. Leaving "Waiting for a tag…" on screen would claim a scan is
+  # still running when none is.
   def handle_info({:nfc, :session_closed}, socket) do
-    {:noreply, socket}
+    if socket.assigns.tag_id do
+      {:noreply, socket}
+    else
+      {:noreply, Mob.Socket.assign(socket, status: "Session closed — no tag read")}
+    end
   end
 
   defp decode_ndef(nil), do: {"Tag read — no NDEF message on it", []}

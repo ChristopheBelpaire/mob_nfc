@@ -75,6 +75,17 @@ defmodule MobNfc.DemoScreenTest do
     assert text(view) =~ "timeout: no tag presented"
   end
 
+  test "a session that closes with nothing read stops claiming it is waiting" do
+    view =
+      MobNfc.DemoScreen
+      |> mount_screen()
+      |> render_info({:tap, :scan})
+      |> render_info({:nfc, :session_closed})
+
+    refute text(view) =~ "Waiting for a tag"
+    assert text(view) =~ "no tag read"
+  end
+
   test "a closed session leaves the last result on screen" do
     view =
       MobNfc.DemoScreen
