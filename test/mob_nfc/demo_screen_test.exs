@@ -19,8 +19,29 @@ defmodule MobNfc.DemoScreenTest do
 
     # text/1 only collects :text nodes, so the button's label is read off the
     # node itself rather than out of the flattened text.
-    assert %{props: %{text: "Scan tag"}} = find(view, :button)
+    assert find(view, :button, text: "Scan tag")
     assert_renderable(view)
+  end
+
+  test "the polling selector starts on both and switches" do
+    view = mount_screen(MobNfc.DemoScreen)
+    assert assigns(view).polling == :both
+
+    view = render_info(view, {:tap, :poll_iso15693})
+    assert assigns(view).polling == :iso15693
+    assert text(view) =~ "One technology only"
+
+    view = render_info(view, {:tap, :poll_both})
+    assert assigns(view).polling == :both
+    assert text(view) =~ "halves how often"
+  end
+
+  test "every polling choice offers a scan button and stays renderable" do
+    for choice <- [:poll_iso14443, :poll_iso15693, :poll_both] do
+      view = MobNfc.DemoScreen |> mount_screen() |> render_info({:tap, choice})
+      assert find(view, :button, text: "Scan tag")
+      assert_renderable(view)
+    end
   end
 
   test "shows the URL of a scanned tag" do

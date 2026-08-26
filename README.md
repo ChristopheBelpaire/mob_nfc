@@ -140,6 +140,13 @@ between the technologies it is asked to poll, so narrowing the list is a real
 speed-up: `polling: [:iso14443]` if all your tags are NTAG/MIFARE/DESFire,
 `polling: [:iso15693]` if they are all vicinity tags.
 
+**For ISO 15693 this is not a micro-optimisation.** Vicinity tags couple far
+more weakly to an iPhone than ISO 14443 ones, and sharing the duty cycle with
+a second technology can be the difference between a tag that reads on contact
+and one that takes a dozen attempts. If your tags are ISO 15693, poll it
+alone. The bundled demo screen has a selector so you can compare the three
+settings against your own tags.
+
 `:iso18092` (FeliCa) also needs
 `com.apple.developer.nfc.readersession.felica.systemcodes` in the host's
 `Info.plist`, with at least one entry. Without it iOS invalidates the session

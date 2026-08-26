@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The demo screen picks which technology to poll (ISO 14443 / ISO 15693 /
+  both), so the trade-off can be measured against real tags rather than
+  guessed at. Polling a weakly-coupling ISO 15693 tag alongside ISO 14443
+  halves how often it is looked for, which on an iPhone is often the
+  difference between reading on contact and barely reading.
+
 - Poll `[:iso14443, :iso15693]` by default. Narrowing to ISO 14443 for speed
   made ISO 15693 vicinity tags invisible, which does not read as "slower" —
   it reads as broken hardware. `:polling` is still there to narrow it
