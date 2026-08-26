@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `MobNfc.available?/0` no longer raises on a build with no native layer
+  linked. The Erlang stub tolerates a failed NIF load so the module stays
+  loadable, which meant every call raised `:nif_not_loaded` instead — including
+  the one function whose job is to answer "can I scan?". It now reports
+  `{:error, :unavailable}`, and the session functions report the same thing
+  through `{:nfc, :error, _}` rather than crashing the screen.
+- Screen tests for `MobNfc.DemoScreen` driven through `Mob.ScreenCase`.
+
 - Android `:tag` sessions fall back to `NfcA` / `NfcB` / `NfcF` / `NfcV` when a
   tag has no `IsoDep` interface. Requiring ISO-DEP locked out every Type 2 tag
   (NTAG213/215/216) — they speak bare ISO 14443-3 frames, not APDUs. iOS never

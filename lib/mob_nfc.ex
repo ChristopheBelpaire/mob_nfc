@@ -76,7 +76,7 @@ defmodule MobNfc do
   """
   @spec available?() :: :ok | {:error, :unavailable | :disabled}
   def available? do
-    case :mob_nfc_nif.nfc_available() do
+    case call_nif(fn -> :mob_nfc_nif.nfc_available() end, :unavailable) do
       :ok -> :ok
       other -> {:error, other}
     end
@@ -101,8 +101,8 @@ defmodule MobNfc do
   """
   @spec start_session(Mob.Socket.t(), keyword()) :: Mob.Socket.t()
   def start_session(socket, opts \\ []) do
-    :mob_nfc_nif.nfc_start_session(:json.encode(session_opts(opts)))
-    socket
+    json = :json.encode(session_opts(opts))
+    cast_nif(socket, fn -> :mob_nfc_nif.nfc_start_session(json) end)
   end
 
   @doc """
@@ -123,8 +123,7 @@ defmodule MobNfc do
   """
   @spec stop_session(Mob.Socket.t()) :: Mob.Socket.t()
   def stop_session(socket) do
-    :mob_nfc_nif.nfc_stop_session()
-    socket
+    cast_nif(socket, fn -> :mob_nfc_nif.nfc_stop_session() end)
   end
 
   @doc """
@@ -153,8 +152,8 @@ defmodule MobNfc do
   """
   @spec transceive(Mob.Socket.t(), binary()) :: Mob.Socket.t()
   def transceive(socket, apdu) when is_binary(apdu) do
-    :mob_nfc_nif.nfc_transceive(Base.encode16(apdu))
-    socket
+    hex = Base.encode16(apdu)
+    cast_nif(socket, fn -> :mob_nfc_nif.nfc_transceive(hex) end)
   end
 
   @doc """
@@ -182,5 +181,44 @@ defmodule MobNfc do
     after
       timeout_ms -> {:error, :timeout}
     end
+  end
+
+  # ── Degrading without the native layer ──────────────────────────────────
+  #
+  # src/mob_nfc_nif.erl deliberately tolerates a failed load so the module
+  # stays loadable on a host/dev build where no NIF is linked — which means
+  # every NIF call raises :nif_not_loaded there instead. A screen asking
+  # whether NFC is available must not crash for that, and a plain
+  # `mix test` of a host app must not either, so the one specific error is
+  # translated into the same answer a device with no NFC radio gives. Any
+  # other ErlangError is a real fault and is re-raised untouched.
+
+  defp call_nif(fun, fallback) do
+    fun.()
+  rescue
+    e in ErlangError ->
+      if e.original == :nif_not_loaded, do: fallback, else: reraise(e, __STACKTRACE__)
+  end
+
+  # The session NIFs return the socket and report asynchronously, so an absent
+  # native layer reports the same way anything else goes wrong does — through
+  # {:nfc, :error, _} — rather than by a separate return value the caller would
+  # have to handle only on the host.
+  defp cast_nif(socket, fun) do
+    fun.()
+    socket
+  rescue
+    e in ErlangError ->
+      if e.original == :nif_not_loaded do
+        send(
+          self(),
+          {:nfc, :error,
+           %{reason: :unavailable, message: "the mob_nfc native layer is not linked into this build"}}
+        )
+
+        socket
+      else
+        reraise(e, __STACKTRACE__)
+      end
   end
 end
