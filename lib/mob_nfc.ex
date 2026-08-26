@@ -6,9 +6,10 @@ defmodule MobNfc do
 
     * `:ndef` — read the NDEF message off a tag and stop. Cheapest path, and
       the only one that works on an NDEF-formatted tag with no ISO-DEP applet.
-    * `:tag` — keep the tag connected so `transceive/2` can run an APDU
-      conversation against it (ISO-DEP / ISO 7816). Needed for anything
-      cryptographic: NTAG 424 DNA authentication, DESFire, a JavaCard applet.
+    * `:tag` — keep the tag connected so `transceive/2` can exchange raw
+      frames with it. Needed for anything cryptographic (NTAG 424 DNA
+      authentication, DESFire, a JavaCard applet) and for writing, which is
+      just another command the tag understands.
 
   Everything is asynchronous — a NIF must never block a scheduler, and both
   platforms are callback-driven anyway. Results arrive as messages to the
@@ -134,9 +135,21 @@ defmodule MobNfc do
   `{:nfc, :tag, _}` has arrived, not before. Sending with no connected tag
   delivers `{:nfc, :error, %{reason: :no_tag}}`.
 
-  APDUs longer than the tag's `max_transceive` (reported in the `{:nfc, :tag,
-  _}` message) are rejected by the transport rather than split — chain them
-  yourself if the applet supports it.
+  The channel is bidirectional, so this is also how you *write* a tag: a
+  `WriteData` on a DESFire or an `0xA2` page write on an NTAG is a command like
+  any other. Build the NDEF bytes with `MobNfc.Ndef.encode/1`.
+
+  "APDU" is the common case, not the only one. Android picks the first
+  transport the tag exposes, in the order `IsoDep`, `NfcA`, `NfcB`, `NfcF`,
+  `NfcV` — a Type 2 tag (NTAG213/215/216) has no ISO-DEP interface and speaks
+  bare ISO 14443-3 frames instead, so what you send it is `<<0x30, page>>`, not
+  an APDU. iOS routes MiFare-family tags through `sendMiFareCommand`, which
+  passes bytes through unparsed, and ISO 7816 tags through `sendCommandAPDU`,
+  which requires a well-formed APDU.
+
+  Commands longer than the tag's `max_transceive` (reported in the `{:nfc,
+  :tag, _}` message, `0` on iOS where CoreNFC exposes no limit) are rejected by
+  the transport rather than split — chain them yourself if the tag supports it.
   """
   @spec transceive(Mob.Socket.t(), binary()) :: Mob.Socket.t()
   def transceive(socket, apdu) when is_binary(apdu) do

@@ -11,11 +11,14 @@ iOS: CoreNFC `NFCTagReaderSession`. Android: `NfcAdapter` reader mode
 | Feature | iOS | Android |
 |---|---|---|
 | `start_session/2` `mode: :ndef` | ✅ | ✅ |
-| `start_session/2` `mode: :tag` + `transceive/2` | ✅ MiFare + ISO 7816 | ✅ ISO-DEP |
+| `start_session/2` `mode: :tag` + `transceive/2` | ✅ MiFare + ISO 7816 | ✅ ISO-DEP, NfcA/B/F/V |
+| Writing a tag (via `transceive/2`) | ✅ | ✅ |
+| `MobNfc.Ndef` encode + decode | ✅ pure Elixir | ✅ pure Elixir |
 | Tag UID in `{:nfc, :tag, _}` | ✅ | ✅ |
 | `max_transceive` | ⚠️ always `0` — CoreNFC exposes no limit | ✅ |
 | `available?/0` distinguishes `:disabled` | ⚠️ never — iOS has no NFC switch | ✅ |
-| Writing tags, HCE card emulation | ❌ | ❌ |
+| High-level `write_ndef/2` helper | ❌ | ❌ |
+| HCE card emulation | ❌ | ❌ |
 
 ## Installation
 
@@ -91,6 +94,32 @@ For a multi-step exchange (an authenticate is three round trips that only make
 sense in order) `MobNfc.transceive_sync/3` blocks the calling process until the
 reply arrives, at the cost of a screen that renders nothing while it waits.
 
+### Writing a tag
+
+`transceive/2` is bidirectional, so writing is a command like any other — build
+the bytes with `MobNfc.Ndef.encode/1` and send whatever your tag understands.
+
+```elixir
+{:ok, message} = MobNfc.Ndef.encode([MobNfc.Ndef.uri_record("https://selinko.com/p/42")])
+
+# Type 2 tag (NTAG213/215/216): the message goes in a 0x03 TLV terminated by
+# 0xFE, written 4 bytes at a time from page 4 with the 0xA2 WRITE command.
+tlv = <<0x03, byte_size(message)>> <> message <> <<0xFE>>
+padded = tlv <> :binary.copy(<<0>>, rem(-byte_size(tlv), 4))
+
+for {chunk, i} <- padded |> :binary.bin_to_list() |> Enum.chunk_every(4) |> Enum.with_index() do
+  MobNfc.transceive(socket, <<0xA2, 4 + i>> <> :binary.list_to_bin(chunk))
+end
+```
+
+On a DESFire / NTAG 424 DNA the equivalent is a `WriteData` APDU inside an
+authenticated session — same call, different bytes.
+
+There is deliberately no `write_ndef/2` wrapper yet: the platform helpers
+(`Ndef.writeNdefMessage`, `NFCNDEFTag.writeNDEF`) also handle formatting a
+virgin tag and its Capability Container, which is a separate piece of work
+from what is here.
+
 ### Messages
 
 ```elixir
@@ -105,11 +134,12 @@ reply arrives, at the cost of a screen that renders nothing while it waits.
 
 ## Limits
 
-- **Read-only.** No NDEF writing and no host card emulation. Both are real
-  work rather than missing plumbing: writing needs a per-technology write path
-  (`Ndef.writeNdefMessage` vs `NFCNDEFTag.writeNDEF`), and HCE needs a
-  `<service>` fragment in the host `AndroidManifest.xml` that a plugin manifest
-  cannot contribute — plus it has no iOS counterpart at all.
+- **No high-level write helper.** Writing works through `transceive/2` (see
+  above), but you drive the tag's command set yourself — there is no
+  `write_ndef/2` that formats a virgin tag or writes its Capability Container.
+- **No host card emulation.** HCE needs a `<service>` fragment in the host
+  `AndroidManifest.xml` that a plugin manifest cannot contribute, and it has no
+  iOS counterpart at all.
 - **Chunked NDEF records are not reassembled.** `MobNfc.Ndef.decode/1` returns
   `{:error, :chunked_unsupported}` rather than silently concatenating them.
 - **Android reader mode is bound to the foreground Activity.** A session

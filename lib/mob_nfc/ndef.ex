@@ -1,11 +1,12 @@
 defmodule MobNfc.Ndef do
   @moduledoc """
-  Pure-Elixir NDEF message decoding.
+  Pure-Elixir NDEF message encoding and decoding.
 
   The native side hands the raw NDEF message bytes straight through — parsing
   happens here so it is testable on the host with no device, and so a caller
   that only wants the bytes (a signed payload to verify, say) never pays for a
-  parse it did not ask for.
+  parse it did not ask for. `encode/1` is the same trade in reverse: it builds
+  the bytes you hand to `MobNfc.transceive/2` when writing a tag.
 
   Wire format is NFC Forum "NDEF 1.0": a message is a sequence of records, each
   a header byte (MB/ME/CF/SR/IL flags + a 3-bit TNF), a type length, a payload
@@ -161,4 +162,130 @@ defmodule MobNfc.Ndef do
   def value(%{tnf: :mime_media, type: type, payload: payload}), do: {:mime, type, payload}
   def value(%{tnf: :absolute_uri, payload: payload}), do: {:absolute_uri, payload}
   def value(%{payload: payload}), do: {:raw, payload}
+
+  @doc """
+  Encode records into a raw NDEF message.
+
+  Sets the MB/ME flags from the record's position, picks the short or long
+  payload-length form per record, and emits an id length only for a record that
+  carries one. Missing `:type`, `:id` and `:payload` keys default to `""`, so a
+  record map need only carry what it actually has.
+
+  An empty list encodes to the canonical empty record `<<0xD0, 0, 0>>` rather
+  than to no bytes at all — that is what a reader expects on a tag that has
+  been erased, whereas a zero-length message is not a valid NDEF message.
+
+  Returns `{:error, :type_too_long}` / `{:error, :id_too_long}` above 255 bytes
+  (the wire format has one byte for each length) and `{:error, :bad_tnf}` for an
+  unrecognised TNF.
+
+      iex> MobNfc.Ndef.encode(%{tnf: :well_known, type: "U", payload: <<0x04, "mob.dev">>})
+      {:ok, <<0xD1, 1, 8, ?U, 0x04, "mob.dev">>}
+  """
+  @spec encode([t()] | t()) :: {:ok, binary()} | {:error, atom()}
+  def encode(record) when is_map(record), do: encode([record])
+
+  def encode([]), do: {:ok, <<0xD0, 0, 0>>}
+
+  def encode(records) when is_list(records) do
+    last = length(records) - 1
+
+    records
+    |> Enum.with_index()
+    |> Enum.reduce_while([], fn {record, index}, acc ->
+      case encode_record(record, index == 0, index == last) do
+        {:ok, bytes} -> {:cont, [bytes | acc]}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+    |> case do
+      {:error, reason} -> {:error, reason}
+      acc -> {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary()}
+    end
+  end
+
+  defp encode_record(record, first?, last?) do
+    type = Map.get(record, :type, "")
+    id = Map.get(record, :id, "")
+    payload = Map.get(record, :payload, "")
+
+    with {:ok, tnf} <- tnf_bits(Map.get(record, :tnf, :unknown)),
+         :ok <- check_length(type, :type_too_long),
+         :ok <- check_length(id, :id_too_long) do
+      sr = if byte_size(payload) < 256, do: 1, else: 0
+      il = if id == "", do: 0, else: 1
+
+      header = <<flag(first?)::1, flag(last?)::1, 0::1, sr::1, il::1, tnf::3>>
+      payload_len = if sr == 1, do: <<byte_size(payload)>>, else: <<byte_size(payload)::32>>
+      id_len = if il == 1, do: <<byte_size(id)>>, else: <<>>
+
+      {:ok, header <> <<byte_size(type)>> <> payload_len <> id_len <> type <> id <> payload}
+    end
+  end
+
+  defp flag(true), do: 1
+  defp flag(false), do: 0
+
+  defp check_length(bytes, _reason) when byte_size(bytes) <= 255, do: :ok
+  defp check_length(_bytes, reason), do: {:error, reason}
+
+  defp tnf_bits(:empty), do: {:ok, 0}
+  defp tnf_bits(:well_known), do: {:ok, 1}
+  defp tnf_bits(:mime_media), do: {:ok, 2}
+  defp tnf_bits(:absolute_uri), do: {:ok, 3}
+  defp tnf_bits(:external), do: {:ok, 4}
+  defp tnf_bits(:unknown), do: {:ok, 5}
+  defp tnf_bits(:unchanged), do: {:ok, 6}
+  defp tnf_bits(:reserved), do: {:ok, 7}
+  defp tnf_bits(_other), do: {:error, :bad_tnf}
+
+  @doc """
+  Build a well-known URI record, abbreviating the longest prefix the NFC Forum
+  table covers.
+
+  The abbreviation is not cosmetic — a Type 2 tag has 144 usable bytes on an
+  NTAG213, and "https://www." costs 12 of them or 1.
+
+      iex> MobNfc.Ndef.uri_record("https://mob.dev")
+      %{tnf: :well_known, type: "U", id: "", payload: <<0x04, "mob.dev">>}
+  """
+  @spec uri_record(binary()) :: t()
+  def uri_record(uri) when is_binary(uri) do
+    {code, rest} = abbreviate(uri)
+    %{tnf: :well_known, type: "U", id: "", payload: <<code>> <> rest}
+  end
+
+  # Index 0 is the empty prefix, which every URI "matches" — skip it and let the
+  # no-match case fall back to it, so the longest real prefix always wins.
+  defp abbreviate(uri) do
+    1..(tuple_size(@uri_prefixes) - 1)
+    |> Enum.filter(&String.starts_with?(uri, elem(@uri_prefixes, &1)))
+    |> Enum.max_by(&byte_size(elem(@uri_prefixes, &1)), fn -> nil end)
+    |> case do
+      nil ->
+        {0, uri}
+
+      index ->
+        {index,
+         binary_part(
+           uri,
+           byte_size(elem(@uri_prefixes, index)),
+           byte_size(uri) - byte_size(elem(@uri_prefixes, index))
+         )}
+    end
+  end
+
+  @doc """
+  Build a well-known Text record.
+
+  The language code is an IETF tag ("en", "fr-BE"); the text is written as
+  UTF-8, which is the encoding the status byte's high bit leaves clear.
+
+      iex> MobNfc.Ndef.text_record("hello", "en")
+      %{tnf: :well_known, type: "T", id: "", payload: <<0x02, "enhello">>}
+  """
+  @spec text_record(binary(), binary()) :: t()
+  def text_record(text, lang \\ "en") when is_binary(text) and is_binary(lang) do
+    %{tnf: :well_known, type: "T", id: "", payload: <<0::1, 0::1, byte_size(lang)::6>> <> lang <> text}
+  end
 end

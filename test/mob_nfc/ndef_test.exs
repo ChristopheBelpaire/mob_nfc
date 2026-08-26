@@ -86,4 +86,127 @@ defmodule MobNfc.NdefTest do
       assert Ndef.value(record) == {:raw, ""}
     end
   end
+
+  describe "encode/1" do
+    test "encodes a single short record" do
+      record = %{tnf: :well_known, type: "U", id: "", payload: <<0x04, "mob.dev">>}
+      assert Ndef.encode([record]) == {:ok, @uri_message}
+    end
+
+    test "accepts a bare record as well as a list" do
+      record = %{tnf: :well_known, type: "U", payload: <<0x04, "mob.dev">>}
+      assert Ndef.encode(record) == Ndef.encode([record])
+    end
+
+    test "defaults missing type, id and payload to empty" do
+      assert {:ok, <<0xD5, 0, 0>>} = Ndef.encode(%{tnf: :unknown})
+    end
+
+    test "sets MB on the first record and ME on the last" do
+      records = List.duplicate(%{tnf: :well_known, type: "T", payload: <<0>>}, 3)
+      # Each record here is 5 bytes: header, type len, payload len, "T", payload.
+      {:ok, <<first, _::binary-size(4), middle, _::binary-size(4), last, _::binary>>} =
+        Ndef.encode(records)
+
+      assert Bitwise.band(first, 0xC0) == 0x80
+      assert Bitwise.band(middle, 0xC0) == 0x00
+      assert Bitwise.band(last, 0xC0) == 0x40
+    end
+
+    test "switches to the 32-bit payload length above 255 bytes" do
+      payload = :binary.copy("x", 300)
+
+      assert {:ok, <<header, 1, 300::32, ?T>> <> ^payload} =
+               Ndef.encode(%{tnf: :well_known, type: "T", payload: payload})
+
+      assert Bitwise.band(header, 0x10) == 0, "SR must be clear for a long record"
+    end
+
+    test "emits an id length only when the record carries an id" do
+      assert {:ok, <<header, 1, 1, 2, ?T, "id", 0>>} =
+               Ndef.encode(%{tnf: :well_known, type: "T", id: "id", payload: <<0>>})
+
+      assert Bitwise.band(header, 0x08) == 0x08, "IL must be set when an id is present"
+    end
+
+    test "an empty list encodes to the canonical empty record" do
+      assert Ndef.encode([]) == {:ok, <<0xD0, 0, 0>>}
+      assert {:ok, [%{tnf: :empty, type: "", id: "", payload: ""}]} = Ndef.decode(<<0xD0, 0, 0>>)
+    end
+
+    test "rejects a type longer than the one-byte length field" do
+      assert Ndef.encode(%{tnf: :external, type: :binary.copy("t", 256)}) == {:error, :type_too_long}
+    end
+
+    test "rejects an id longer than the one-byte length field" do
+      assert Ndef.encode(%{tnf: :external, type: "t", id: :binary.copy("i", 256)}) ==
+               {:error, :id_too_long}
+    end
+
+    test "rejects an unrecognised TNF" do
+      assert Ndef.encode(%{tnf: :nonsense, type: "T"}) == {:error, :bad_tnf}
+    end
+
+    test "reports the first failing record rather than encoding a partial message" do
+      good = %{tnf: :well_known, type: "T", payload: <<0>>}
+      assert Ndef.encode([good, %{tnf: :bogus}, good]) == {:error, :bad_tnf}
+    end
+  end
+
+  describe "encode/1 round-trips decode/1" do
+    test "for a single record" do
+      records = [%{tnf: :well_known, type: "U", id: "", payload: <<0x04, "mob.dev">>}]
+      {:ok, bytes} = Ndef.encode(records)
+      assert Ndef.decode(bytes) == {:ok, records}
+    end
+
+    test "for a mixed multi-record message with ids and a long payload" do
+      records = [
+        %{tnf: :well_known, type: "U", id: "", payload: <<0x04, "mob.dev">>},
+        %{tnf: :mime_media, type: "application/json", id: "meta", payload: "{}"},
+        %{tnf: :external, type: "selinko.com:seal", id: "", payload: :binary.copy(<<7>>, 400)}
+      ]
+
+      {:ok, bytes} = Ndef.encode(records)
+      assert Ndef.decode(bytes) == {:ok, records}
+    end
+
+    test "for records built by the constructors" do
+      records = [Ndef.uri_record("https://selinko.com/p/42"), Ndef.text_record("bonjour", "fr")]
+      {:ok, bytes} = Ndef.encode(records)
+      assert {:ok, decoded} = Ndef.decode(bytes)
+
+      assert Enum.map(decoded, &Ndef.value/1) == [
+               {:uri, "https://selinko.com/p/42"},
+               {:text, "bonjour", "fr"}
+             ]
+    end
+  end
+
+  describe "uri_record/1" do
+    test "abbreviates the longest matching prefix" do
+      # "https://www." (0x02) must win over "https://" (0x04).
+      assert %{payload: <<0x02, "mob.dev">>} = Ndef.uri_record("https://www.mob.dev")
+    end
+
+    test "leaves a URI with no known prefix unabbreviated" do
+      assert %{payload: <<0x00, "spotify:track:xyz">>} = Ndef.uri_record("spotify:track:xyz")
+    end
+
+    test "round-trips through value/1" do
+      for uri <- ["https://mob.dev", "http://www.example.org/a", "tel:+3221234567", "urn:nfc:x"] do
+        assert Ndef.value(Ndef.uri_record(uri)) == {:uri, uri}
+      end
+    end
+  end
+
+  describe "text_record/2" do
+    test "defaults to English" do
+      assert Ndef.value(Ndef.text_record("hi")) == {:text, "hi", "en"}
+    end
+
+    test "carries a regional language tag" do
+      assert Ndef.value(Ndef.text_record("bonjour", "fr-BE")) == {:text, "bonjour", "fr-BE"}
+    end
+  end
 end

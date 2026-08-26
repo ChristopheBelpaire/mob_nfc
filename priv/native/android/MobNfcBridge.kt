@@ -21,6 +21,11 @@ import android.nfc.NfcAdapter
 import android.nfc.Tag
 import android.nfc.tech.IsoDep
 import android.nfc.tech.Ndef
+import android.nfc.tech.NfcA
+import android.nfc.tech.NfcB
+import android.nfc.tech.NfcF
+import android.nfc.tech.NfcV
+import android.nfc.tech.TagTechnology
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -77,7 +82,7 @@ object MobNfcBridge : io.mob.plugin.MobActivityAware {
 
     @Volatile private var sessionMode: String = "ndef"
 
-    @Volatile private var connectedTag: IsoDep? = null
+    @Volatile private var transport: TagTransport? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -151,8 +156,8 @@ object MobNfcBridge : io.mob.plugin.MobActivityAware {
         pid: Long,
         hexApdu: String,
     ) {
-        val isoDep =
-            connectedTag ?: run {
+        val open =
+            transport ?: run {
                 nativeDeliverError(pid, "no_tag", "no connected tag — start a :tag session and wait for {:nfc, :tag, _}")
                 return
             }
@@ -165,7 +170,7 @@ object MobNfcBridge : io.mob.plugin.MobActivityAware {
             }
         io.execute {
             try {
-                nativeDeliverResponse(pid, isoDep.transceive(apdu))
+                nativeDeliverResponse(pid, open.transceive(apdu))
             } catch (e: IOException) {
                 // Tag left the field mid-exchange, or the applet dropped the
                 // connection. The session is dead either way.
@@ -184,20 +189,20 @@ object MobNfcBridge : io.mob.plugin.MobActivityAware {
         val tech = tag.techList.joinToString(",") { it.substringAfterLast('.') }
 
         if (sessionMode == "tag") {
-            val isoDep =
-                IsoDep.get(tag) ?: run {
-                    nativeDeliverError(pid, "unsupported_tag", "tag has no ISO-DEP interface (tech: $tech)")
+            val open =
+                openTransport(tag) ?: run {
+                    nativeDeliverError(pid, "unsupported_tag", "no transceivable interface on tag (tech: $tech)")
                     return
                 }
             try {
-                isoDep.connect()
+                open.connect()
             } catch (e: IOException) {
                 nativeDeliverError(pid, "tag_lost", e.message ?: "connect failed")
                 return
             }
-            connectedTag = isoDep
+            transport = open
             cancelTimeout()
-            nativeDeliverTag(pid, tag.id, tech, ByteArray(0), isoDep.maxTransceiveLength)
+            nativeDeliverTag(pid, tag.id, tech, ByteArray(0), open.maxTransceiveLength)
             return
         }
 
@@ -206,6 +211,43 @@ object MobNfcBridge : io.mob.plugin.MobActivityAware {
         val ndefBytes = readNdef(tag)
         nativeDeliverTag(pid, tag.id, tech, ndefBytes, 0)
         closeSession(deliverClosed = true)
+    }
+
+    // ── Transport selection ───────────────────────────────────────────────
+    // Android declares transceive() separately on each tech class rather than on
+    // the shared TagTechnology interface, so there is nothing to hold a
+    // "connected tag" in without a wrapper. This is that wrapper.
+    private class TagTransport(
+        val name: String,
+        private val tech: TagTechnology,
+        private val send: (ByteArray) -> ByteArray,
+        val maxTransceiveLength: Int,
+    ) {
+        fun connect() = tech.connect()
+
+        fun close() = tech.close()
+
+        fun transceive(bytes: ByteArray): ByteArray = send(bytes)
+    }
+
+    // ISO-DEP first, then the bare ISO 14443-3 / 15693 / 18092 transports.
+    //
+    // The fallback is what makes :tag mode reach a Type 2 tag at all: an
+    // NTAG213/215/216 exposes NfcA, MifareUltralight, Ndef and NdefFormatable
+    // but NO IsoDep — it speaks 0x30 READ / 0xA2 WRITE frames, not APDUs — so
+    // requiring IsoDep locked out the most common NDEF tag on the market.
+    // iOS never had the problem: CoreNFC hands those tags over as
+    // NFCMiFareTag and sendMiFareCommand passes raw bytes through.
+    //
+    // MifareUltralight is deliberately absent: a tag that exposes it always
+    // exposes NfcA too, and at this level their transceive is the same frame.
+    private fun openTransport(tag: Tag): TagTransport? {
+        IsoDep.get(tag)?.let { return TagTransport("IsoDep", it, it::transceive, it.maxTransceiveLength) }
+        NfcA.get(tag)?.let { return TagTransport("NfcA", it, it::transceive, it.maxTransceiveLength) }
+        NfcB.get(tag)?.let { return TagTransport("NfcB", it, it::transceive, it.maxTransceiveLength) }
+        NfcF.get(tag)?.let { return TagTransport("NfcF", it, it::transceive, it.maxTransceiveLength) }
+        NfcV.get(tag)?.let { return TagTransport("NfcV", it, it::transceive, it.maxTransceiveLength) }
+        return null
     }
 
     // Returns an empty array for a tag with no NDEF message, or one that went
@@ -236,14 +278,14 @@ object MobNfcBridge : io.mob.plugin.MobActivityAware {
         cancelTimeout()
         val pid = sessionPid
         sessionPid = 0L
-        connectedTag?.let {
+        transport?.let {
             try {
                 it.close()
             } catch (e: IOException) {
-                Log.w(TAG, "IsoDep close failed: ${e.message}")
+                Log.w(TAG, "${it.name} close failed: ${e.message}")
             }
         }
-        connectedTag = null
+        transport = null
         val activity = activityRef?.get()
         if (activity != null) {
             mainHandler.post { NfcAdapter.getDefaultAdapter(activity)?.disableReaderMode(activity) }
@@ -259,7 +301,7 @@ object MobNfcBridge : io.mob.plugin.MobActivityAware {
                 val pid = sessionPid
                 // A connected :tag session is an open conversation, not an idle
                 // wait — only time out while still hunting for a tag.
-                if (pid != 0L && connectedTag == null) {
+                if (pid != 0L && transport == null) {
                     nativeDeliverError(pid, "timeout", "no tag presented within ${timeoutMs}ms")
                     closeSession(deliverClosed = true)
                 }
