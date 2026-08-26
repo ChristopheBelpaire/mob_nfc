@@ -66,10 +66,12 @@ defmodule MobNfc.DemoScreen do
     ~MOB(<Button text={label} background={bg} text_color={fg} text_size={:sm} padding={:space_sm} weight={1} on_tap={tap} />)
   end
 
-  defp polling_hint(:both),
-    do: "Alternates between both — halves how often each is looked for"
+  # Said out loud because a control that silently does nothing is worse than no
+  # control: this screen only runs :ndef sessions, and on iOS those are
+  # NFCNDEFReaderSession, whose discovery iOS schedules itself.
+  defp polling_hint(:both), do: "Android: alternates between both · iOS: ignored in NDEF mode"
 
-  defp polling_hint(_one), do: "One technology only — fastest, and best for a weak tag"
+  defp polling_hint(_one), do: "Android: this one only, fastest · iOS: ignored in NDEF mode"
 
   # The reader round-robins across the technologies it polls. ISO 15693 couples
   # more weakly than ISO 14443 to begin with, so sharing the duty cycle can be

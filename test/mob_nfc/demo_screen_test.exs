@@ -29,11 +29,11 @@ defmodule MobNfc.DemoScreenTest do
 
     view = render_info(view, {:tap, :poll_iso15693})
     assert assigns(view).polling == :iso15693
-    assert text(view) =~ "One technology only"
+    assert text(view) =~ "this one only"
 
     view = render_info(view, {:tap, :poll_both})
     assert assigns(view).polling == :both
-    assert text(view) =~ "halves how often"
+    assert text(view) =~ "alternates between both"
   end
 
   test "every polling choice offers a scan button and stays renderable" do

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- iOS reads NDEF through `NFCNDEFReaderSession`. Using `NFCTagReaderSession`
+  for both modes — so every `{:nfc, :tag, _}` carried a UID — meant an EM4425
+  (em|echo-V, NFC Forum Type 5) that NFC Tools reads on the same phone was
+  never discovered at all. iOS schedules its own discovery for an NDEF session
+  and reaches tags a raw ISO 15693 inventory does not. The UID is recovered by
+  protocol conformance where available. `:tag` mode is unchanged.
+- On iOS, `:polling` therefore applies to `:tag` mode only. Android honours it
+  in both.
+
 - The demo screen picks which technology to poll (ISO 14443 / ISO 15693 /
   both), so the trade-off can be measured against real tags rather than
   guessed at. Polling a weakly-coupling ISO 15693 tag alongside ISO 14443
