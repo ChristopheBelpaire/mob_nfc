@@ -238,8 +238,22 @@ defmodule MobNfc do
   # {:nfc, :error, _} — rather than by a separate return value the caller would
   # have to handle only on the host.
   defp cast_nif(socket, fun) do
-    fun.()
-    socket
+    # The Android NIFs report a failure to reach the JVM by RETURNING an atom
+    # rather than by raising — and discarding it made a session that never
+    # started look exactly like one waiting for a tag, forever. Anything but
+    # :ok is reported on the same channel as every other failure.
+    case fun.() do
+      :ok ->
+        socket
+
+      other ->
+        send(
+          self(),
+          {:nfc, :error, %{reason: other, message: "the native layer refused to start the session"}}
+        )
+
+        socket
+    end
   rescue
     e in ErlangError ->
       if e.original == :nif_not_loaded do

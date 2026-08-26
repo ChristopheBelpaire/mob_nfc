@@ -14,7 +14,8 @@ defmodule MobNfc.DemoScreen do
        status: status_for_availability(),
        records: [],
        tag_id: nil,
-       tech: []
+       tech: [],
+       failed?: false
      )}
   end
 
@@ -75,7 +76,13 @@ defmodule MobNfc.DemoScreen do
     {:noreply,
      socket
      |> MobNfc.start_session(mode: :ndef, message: "Hold your phone near the tag")
-     |> Mob.Socket.assign(status: "Waiting for a tag…", records: [], tag_id: nil, tech: [])}
+     |> Mob.Socket.assign(
+       status: "Waiting for a tag…",
+       records: [],
+       tag_id: nil,
+       tech: [],
+       failed?: false
+     )}
   end
 
   def handle_info({:nfc, :tag, %{id: id, tech: tech, ndef: ndef}}, socket) do
@@ -84,14 +91,18 @@ defmodule MobNfc.DemoScreen do
   end
 
   def handle_info({:nfc, :error, %{reason: reason, message: message}}, socket) do
-    {:noreply, Mob.Socket.assign(socket, status: "#{reason}: #{message}")}
+    {:noreply, Mob.Socket.assign(socket, status: "#{reason}: #{message}", failed?: true)}
   end
 
   # A session can close with nothing read — the user dismissed the sheet, or it
   # timed out. Leaving "Waiting for a tag…" on screen would claim a scan is
   # still running when none is.
+  # An error always arrives BEFORE the session_closed that follows it, so
+  # overwriting the status here buried the only message that said what actually
+  # went wrong — "timeout: no tag presented" became "Session closed", one frame
+  # later. Only a session that closed with nothing to say gets this text.
   def handle_info({:nfc, :session_closed}, socket) do
-    if socket.assigns.tag_id do
+    if socket.assigns.tag_id || socket.assigns.failed? do
       {:noreply, socket}
     else
       {:noreply, Mob.Socket.assign(socket, status: "Session closed — no tag read")}

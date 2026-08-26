@@ -142,8 +142,18 @@ object MobNfcBridge : io.mob.plugin.MobActivityAware {
         // only that an actual removal is noticed later.
         val extras = Bundle().apply { putInt(NfcAdapter.EXTRA_READER_PRESENCE_CHECK_DELAY, 500) }
 
+        // enableReaderMode runs inside a post, where a throw would be swallowed by
+        // the looper and leave the caller waiting for a tag nobody is looking
+        // for. Report it instead, and log the flags — a session that polls the
+        // wrong technology looks identical to one that polls nothing.
         mainHandler.post {
-            adapter.enableReaderMode(activity, ::onTagDiscovered, flags, extras)
+            try {
+                adapter.enableReaderMode(activity, ::onTagDiscovered, flags, extras)
+                Log.i(TAG, "reader mode enabled: mode=$sessionMode flags=0x${flags.toString(16)}")
+            } catch (e: RuntimeException) {
+                Log.e(TAG, "enableReaderMode failed: ${e.message}")
+                nativeDeliverError(pid, "unavailable", e.message ?: "enableReaderMode failed")
+            }
         }
         armTimeout(timeoutMs)
     }
@@ -206,9 +216,23 @@ object MobNfcBridge : io.mob.plugin.MobActivityAware {
     // Runs on a binder thread supplied by NfcAdapter, never the main thread,
     // so the blocking connect/read below is already off the UI path.
     private fun onTagDiscovered(tag: Tag) {
+        try {
+            handleTag(tag)
+        } catch (e: Throwable) {
+            // This runs on a binder thread owned by NfcAdapter. Anything thrown
+            // here dies with that thread — no crash, no log, and a caller left
+            // waiting for a tag that was in fact found and dropped.
+            Log.e(TAG, "onTagDiscovered failed: ${e.javaClass.simpleName}: ${e.message}", e)
+            val pid = sessionPid
+            if (pid != 0L) nativeDeliverError(pid, "tag_lost", e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    private fun handleTag(tag: Tag) {
         val pid = sessionPid
-        if (pid == 0L) return
         val tech = tag.techList.joinToString(",") { it.substringAfterLast('.') }
+        Log.i(TAG, "tag discovered: tech=$tech pid=$pid")
+        if (pid == 0L) return
 
         if (sessionMode == "tag") {
             val open =
@@ -231,7 +255,9 @@ object MobNfcBridge : io.mob.plugin.MobActivityAware {
         // :ndef — read the message and end the session; there is nothing more
         // this mode can do with the tag.
         val ndefBytes = readNdef(tag)
+        Log.i(TAG, "delivering tag: id=${tag.id.size}B ndef=${ndefBytes.size}B")
         nativeDeliverTag(pid, tag.id, tech, ndefBytes, 0)
+        Log.i(TAG, "delivered tag")
         closeSession(deliverClosed = true)
     }
 
