@@ -11,7 +11,7 @@ iOS: CoreNFC `NFCTagReaderSession`. Android: `NfcAdapter` reader mode
 | Feature | iOS | Android |
 |---|---|---|
 | `start_session/2` `mode: :ndef` | ✅ | ✅ |
-| `start_session/2` `mode: :tag` + `transceive/2` | ✅ MiFare + ISO 7816 | ✅ ISO-DEP, NfcA/B/F/V |
+| `start_session/2` `mode: :tag` + `transceive/2` | ✅ MiFare, ISO 7816, ISO 15693 (iOS 14+) | ✅ ISO-DEP, NfcA/B/F/V |
 | Writing a tag (via `transceive/2`) | ✅ | ✅ |
 | `MobNfc.Ndef` encode + decode | ✅ pure Elixir | ✅ pure Elixir |
 | Tag UID in `{:nfc, :tag, _}` | ✅ | ✅ |
@@ -134,10 +134,11 @@ from what is here.
 
 ### Detection speed
 
-`start_session/2` polls ISO 14443 only by default. The reader alternates
-between the technologies it is asked to poll, so each extra one makes an
-NFC-A tag take measurably longer to spot. Add `polling: [:iso14443,
-:iso15693]` only if you actually have vicinity tags.
+`start_session/2` polls `[:iso14443, :iso15693]` by default — the two
+technologies that need no extra `Info.plist` key. The reader alternates
+between the technologies it is asked to poll, so narrowing the list is a real
+speed-up: `polling: [:iso14443]` if all your tags are NTAG/MIFARE/DESFire,
+`polling: [:iso15693]` if they are all vicinity tags.
 
 `:iso18092` (FeliCa) also needs
 `com.apple.developer.nfc.readersession.felica.systemcodes` in the host's

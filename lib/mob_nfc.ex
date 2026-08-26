@@ -71,12 +71,15 @@ defmodule MobNfc do
 
   @default_message "Hold your phone near the NFC tag"
 
-  # ISO 14443 alone by default. The reader hardware round-robins across the
-  # technologies it is asked to poll, so every extra one makes each ISO 14443
-  # cycle less frequent and detection measurably slower — and ISO 14443 is what
-  # NTAG, MIFARE and DESFire all speak. Ask for more only when you have tags
-  # that need it.
-  @default_polling [:iso14443]
+  # The two technologies that need no extra Info.plist key: ISO 14443 (NTAG,
+  # MIFARE, DESFire) and ISO 15693 (vicinity tags — ICODE and friends).
+  #
+  # Polling both costs detection speed, because the reader round-robins across
+  # the technologies it is asked for. Narrowing to one is a real optimisation
+  # and `:polling` is there for it — but it is not the default, because a
+  # default that cannot see a whole family of tags does not read as "slightly
+  # slower", it reads as broken hardware.
+  @default_polling [:iso14443, :iso15693]
 
   @doc """
   Whether NFC can be used right now.
@@ -109,9 +112,10 @@ defmodule MobNfc do
       regardless.
 
     * `:polling` — which NFC technologies to poll, as a list. Defaults to
-      `[:iso14443]` — NFC-A/B, which covers NTAG, MIFARE and DESFire. Add
-      `:iso15693` for vicinity tags or `:iso18092` for FeliCa. Each extra
-      technology slows detection, because the reader alternates between them.
+      `[:iso14443, :iso15693]`: NFC-A/B (NTAG, MIFARE, DESFire) plus vicinity
+      tags. Narrow it to a single entry to speed up detection — the reader
+      alternates between the technologies it polls, so each one it can skip
+      makes the others come round more often. `:iso18092` adds FeliCa.
 
       `:iso18092` additionally requires
       `com.apple.developer.nfc.readersession.felica.systemcodes` in the host's

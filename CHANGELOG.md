@@ -2,10 +2,17 @@
 
 ## Unreleased
 
-- Poll ISO 14443 only by default, configurable via `start_session(socket,
-  polling: [...])`. The reader round-robins across the technologies it polls,
-  so the previous ISO 14443 + ISO 15693 pair halved how often an NFC-A tag was
-  looked for — and NTAG, MIFARE and DESFire all speak ISO 14443.
+- Poll `[:iso14443, :iso15693]` by default. Narrowing to ISO 14443 for speed
+  made ISO 15693 vicinity tags invisible, which does not read as "slower" —
+  it reads as broken hardware. `:polling` is still there to narrow it
+  deliberately.
+- iOS: `transceive/2` now works on ISO 15693 tags (iOS 14+), via
+  `sendRequestWithFlag:commandCode:data:`. The caller passes the same whole
+  frame Android's `NfcV.transceive` takes — flags byte, command byte, data —
+  and gets back the response flag as the leading byte, also as on Android.
+
+- `start_session/2` takes a `:polling` option choosing which technologies the
+  reader looks for.
 - iOS: a failed connect or read now calls `restartPolling` (three times) and
   keeps the scan sheet up, instead of ending the session. A hand shifting a
   millimetre drops the field constantly; making that restart the whole flow was

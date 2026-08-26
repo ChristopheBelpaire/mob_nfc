@@ -541,8 +541,47 @@ static ERL_NIF_TERM nif_nfc_transceive(ErlNifEnv *env, int argc, const ERL_NIF_T
                 }];
               return;
           }
+          if (tag.type == NFCTagTypeISO15693) {
+              if (@available(iOS 14.0, *)) {
+                  /* ISO 15693 has no APDUs. Its request frame is one flags
+                   * byte, one command byte, then data — which is exactly the
+                   * frame Android's NfcV.transceive takes whole, so callers
+                   * write the same bytes for both platforms and this splits
+                   * them apart for CoreNFC's typed API. */
+                  const uint8_t *frame = apdu.bytes;
+                  if (apdu.length < 2) {
+                      nfc_send_error(pid, "badarg",
+                                     @"an ISO 15693 request needs at least a flags byte and a "
+                                     @"command byte");
+                      return;
+                  }
+                  NSData *payload = [apdu subdataWithRange:NSMakeRange(2, apdu.length - 2)];
+                  [(id<NFCISO15693Tag>)tag
+                      sendRequestWithFlag:frame[0]
+                              commandCode:frame[1]
+                                     data:payload.length > 0 ? payload : nil
+                        completionHandler:^(NFCISO15693ResponseFlag response_flag,
+                                            NSData *_Nullable response, NSError *_Nullable error) {
+                          if (error) {
+                              nfc_send_error(pid, "tag_lost", error.localizedDescription);
+                              return;
+                          }
+                          /* Re-attach the response flag as the leading byte:
+                           * NfcV.transceive returns it that way on Android. */
+                          uint8_t flag_byte = (uint8_t)response_flag;
+                          NSMutableData *full = [NSMutableData dataWithBytes:&flag_byte length:1];
+                          if (response)
+                              [full appendData:response];
+                          nfc_send_response(pid, full);
+                        }];
+                  return;
+              }
+              nfc_send_error(pid, "unsupported_tag",
+                             @"raw ISO 15693 exchange requires iOS 14 or later");
+              return;
+          }
           nfc_send_error(pid, "unsupported_tag",
-                         @"connected tag supports neither MiFare nor ISO 7816 commands");
+                         @"connected tag supports none of MiFare, ISO 7816 or ISO 15693 commands");
         });
     }
     return enif_make_atom(env, "ok");

@@ -41,18 +41,22 @@ defmodule MobNfcTest do
   end
 
   describe "session_opts/1" do
-    test "defaults to an ndef session with a 20s timeout, polling ISO 14443 only" do
+    test "defaults to an ndef session with a 20s timeout, polling both keyless technologies" do
       assert MobNfc.session_opts([]) == %{
                "mode" => "ndef",
                "message" => "Hold your phone near the NFC tag",
                "timeout_ms" => 20_000,
-               "polling" => ["iso14443"]
+               "polling" => ["iso14443", "iso15693"]
              }
     end
 
+    test "narrowing the polling list is honoured" do
+      assert %{"polling" => ["iso14443"]} = MobNfc.session_opts(polling: [:iso14443])
+    end
+
     test "serialises the polling list as strings" do
-      assert %{"polling" => ["iso14443", "iso15693"]} =
-               MobNfc.session_opts(polling: [:iso14443, :iso15693])
+      assert %{"polling" => ["iso14443", "iso18092"]} =
+               MobNfc.session_opts(polling: [:iso14443, :iso18092])
     end
 
     test "serialises the mode atom as a string" do
