@@ -1,0 +1,285 @@
+// mob_nfc plugin — Android bridge (NfcAdapter reader mode).
+//
+// MobPluginBootstrap.registerAll() calls register() at startup and hands over
+// the Activity (MobActivityAware). The native thunks (nativeRegister + the
+// deliver hooks) are exported from the sibling zig NIF mob_nfc_nif.zig.
+//
+// No MobPermissionProvider: android.permission.NFC is an install-time "normal"
+// permission, so there is nothing to request at runtime — availability is a
+// hardware/settings question, answered by nfc_available().
+//
+// DESIGN NOTE: reader mode (enableReaderMode) rather than the foreground
+// dispatch / intent-filter route. Reader mode needs no <intent-filter> in the
+// host AndroidManifest — which the plugin manifest cannot contribute anyway —
+// keeps the platform's own tag-discovered UI and sound out of the way, and
+// binds the tag to a callback we own instead of to an Activity relaunch.
+// The cost is that it only works while the host Activity is in the foreground.
+package io.mob.nfc
+
+import android.app.Activity
+import android.nfc.NfcAdapter
+import android.nfc.Tag
+import android.nfc.tech.IsoDep
+import android.nfc.tech.Ndef
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import org.json.JSONObject
+import java.io.IOException
+import java.lang.ref.WeakReference
+import java.util.concurrent.Executors
+
+object MobNfcBridge : io.mob.plugin.MobActivityAware {
+    private const val TAG = "MobNfc"
+
+    private var activityRef: WeakReference<Activity>? = null
+
+    @JvmStatic external fun nativeRegister()
+
+    // {:nfc, :tag, %{id:, tech:, ndef:, max_transceive:}} — an empty `ndef`
+    // array means the tag carries no NDEF message (the Zig side maps it to nil).
+    @JvmStatic external fun nativeDeliverTag(
+        pid: Long,
+        id: ByteArray,
+        tech: String,
+        ndef: ByteArray,
+        maxTransceive: Int,
+    )
+
+    // {:nfc, :response, binary}
+    @JvmStatic external fun nativeDeliverResponse(
+        pid: Long,
+        bytes: ByteArray,
+    )
+
+    // {:nfc, :error, %{reason:, message:}}
+    @JvmStatic external fun nativeDeliverError(
+        pid: Long,
+        reason: String,
+        message: String,
+    )
+
+    // {:nfc, :session_closed}
+    @JvmStatic external fun nativeDeliverClosed(pid: Long)
+
+    @JvmStatic fun register() = nativeRegister()
+
+    override fun setActivity(activity: Activity) {
+        activityRef = WeakReference(activity)
+    }
+
+    // ── Session state ─────────────────────────────────────────────────────
+    // Written from the NIF (a BEAM scheduler thread) and from the reader
+    // callback (a binder thread), read from both plus the io executor, hence
+    // @Volatile throughout.
+    @Volatile private var sessionPid: Long = 0L
+
+    @Volatile private var sessionMode: String = "ndef"
+
+    @Volatile private var connectedTag: IsoDep? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    // IsoDep.transceive and Ndef.connect are blocking I/O against the tag. The
+    // NIF calls in on a BEAM scheduler thread, so every tag operation hops here
+    // instead — a blocked scheduler stalls the whole VM.
+    private val io = Executors.newSingleThreadExecutor()
+
+    private var timeoutRunnable: Runnable? = null
+
+    @JvmStatic
+    fun nfc_available(): String {
+        val activity = activityRef?.get() ?: return "unavailable"
+        val adapter = NfcAdapter.getDefaultAdapter(activity) ?: return "unavailable"
+        return if (adapter.isEnabled) "ok" else "disabled"
+    }
+
+    @JvmStatic
+    fun nfc_start_session(
+        pid: Long,
+        optsJson: String,
+    ) {
+        val activity =
+            activityRef?.get() ?: run {
+                nativeDeliverError(pid, "unavailable", "no host activity")
+                return
+            }
+        val adapter =
+            NfcAdapter.getDefaultAdapter(activity) ?: run {
+                nativeDeliverError(pid, "unavailable", "device has no NFC adapter")
+                return
+            }
+        if (!adapter.isEnabled) {
+            nativeDeliverError(pid, "disabled", "NFC is switched off in system settings")
+            return
+        }
+
+        val opts =
+            try {
+                JSONObject(optsJson)
+            } catch (e: org.json.JSONException) {
+                JSONObject()
+            }
+        sessionPid = pid
+        sessionMode = opts.optString("mode", "ndef")
+        val timeoutMs = opts.optLong("timeout_ms", 20_000L)
+
+        var flags =
+            NfcAdapter.FLAG_READER_NFC_A or
+                NfcAdapter.FLAG_READER_NFC_B or
+                NfcAdapter.FLAG_READER_NFC_F or
+                NfcAdapter.FLAG_READER_NFC_V or
+                NfcAdapter.FLAG_READER_NO_PLATFORM_SOUNDS
+        // In :tag mode the platform's NDEF probe costs a round trip we never
+        // use — we connect IsoDep ourselves the moment the tag appears.
+        if (sessionMode == "tag") flags = flags or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK
+
+        mainHandler.post {
+            adapter.enableReaderMode(activity, ::onTagDiscovered, flags, Bundle())
+        }
+        armTimeout(timeoutMs)
+    }
+
+    @JvmStatic
+    fun nfc_stop_session() {
+        closeSession(deliverClosed = true)
+    }
+
+    @JvmStatic
+    fun nfc_transceive(
+        pid: Long,
+        hexApdu: String,
+    ) {
+        val isoDep =
+            connectedTag ?: run {
+                nativeDeliverError(pid, "no_tag", "no connected tag — start a :tag session and wait for {:nfc, :tag, _}")
+                return
+            }
+        val apdu =
+            try {
+                decodeHex(hexApdu)
+            } catch (e: IllegalArgumentException) {
+                nativeDeliverError(pid, "badarg", "APDU is not valid base16")
+                return
+            }
+        io.execute {
+            try {
+                nativeDeliverResponse(pid, isoDep.transceive(apdu))
+            } catch (e: IOException) {
+                // Tag left the field mid-exchange, or the applet dropped the
+                // connection. The session is dead either way.
+                nativeDeliverError(pid, "tag_lost", e.message ?: "transceive failed")
+                closeSession(deliverClosed = true)
+            }
+        }
+    }
+
+    // ── Reader callback ───────────────────────────────────────────────────
+    // Runs on a binder thread supplied by NfcAdapter, never the main thread,
+    // so the blocking connect/read below is already off the UI path.
+    private fun onTagDiscovered(tag: Tag) {
+        val pid = sessionPid
+        if (pid == 0L) return
+        val tech = tag.techList.joinToString(",") { it.substringAfterLast('.') }
+
+        if (sessionMode == "tag") {
+            val isoDep =
+                IsoDep.get(tag) ?: run {
+                    nativeDeliverError(pid, "unsupported_tag", "tag has no ISO-DEP interface (tech: $tech)")
+                    return
+                }
+            try {
+                isoDep.connect()
+            } catch (e: IOException) {
+                nativeDeliverError(pid, "tag_lost", e.message ?: "connect failed")
+                return
+            }
+            connectedTag = isoDep
+            cancelTimeout()
+            nativeDeliverTag(pid, tag.id, tech, ByteArray(0), isoDep.maxTransceiveLength)
+            return
+        }
+
+        // :ndef — read the message and end the session; there is nothing more
+        // this mode can do with the tag.
+        val ndefBytes = readNdef(tag)
+        nativeDeliverTag(pid, tag.id, tech, ndefBytes, 0)
+        closeSession(deliverClosed = true)
+    }
+
+    // Returns an empty array for a tag with no NDEF message, or one that went
+    // out of range mid-read: the caller already has the tag id and tech list,
+    // and an empty message says "nothing to parse" as well as an error would.
+    private fun readNdef(tag: Tag): ByteArray {
+        val ndef = Ndef.get(tag) ?: return ByteArray(0)
+        return try {
+            ndef.connect()
+            (ndef.ndefMessage ?: ndef.cachedNdefMessage)?.toByteArray() ?: ByteArray(0)
+        } catch (e: IOException) {
+            Log.w(TAG, "NDEF read failed: ${e.message}")
+            ByteArray(0)
+        } catch (e: android.nfc.FormatException) {
+            Log.w(TAG, "NDEF malformed: ${e.message}")
+            ByteArray(0)
+        } finally {
+            try {
+                ndef.close()
+            } catch (e: IOException) {
+                Log.w(TAG, "NDEF close failed: ${e.message}")
+            }
+        }
+    }
+
+    // ── Session teardown ──────────────────────────────────────────────────
+    private fun closeSession(deliverClosed: Boolean) {
+        cancelTimeout()
+        val pid = sessionPid
+        sessionPid = 0L
+        connectedTag?.let {
+            try {
+                it.close()
+            } catch (e: IOException) {
+                Log.w(TAG, "IsoDep close failed: ${e.message}")
+            }
+        }
+        connectedTag = null
+        val activity = activityRef?.get()
+        if (activity != null) {
+            mainHandler.post { NfcAdapter.getDefaultAdapter(activity)?.disableReaderMode(activity) }
+        }
+        if (deliverClosed && pid != 0L) nativeDeliverClosed(pid)
+    }
+
+    private fun armTimeout(timeoutMs: Long) {
+        cancelTimeout()
+        if (timeoutMs <= 0L) return
+        val runnable =
+            Runnable {
+                val pid = sessionPid
+                // A connected :tag session is an open conversation, not an idle
+                // wait — only time out while still hunting for a tag.
+                if (pid != 0L && connectedTag == null) {
+                    nativeDeliverError(pid, "timeout", "no tag presented within ${timeoutMs}ms")
+                    closeSession(deliverClosed = true)
+                }
+            }
+        timeoutRunnable = runnable
+        mainHandler.postDelayed(runnable, timeoutMs)
+    }
+
+    private fun cancelTimeout() {
+        timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        timeoutRunnable = null
+    }
+
+    private fun decodeHex(hex: String): ByteArray {
+        require(hex.length % 2 == 0) { "odd-length hex" }
+        return ByteArray(hex.length / 2) { i ->
+            val hi = Character.digit(hex[i * 2], 16)
+            val lo = Character.digit(hex[i * 2 + 1], 16)
+            require(hi >= 0 && lo >= 0) { "non-hex digit" }
+            ((hi shl 4) or lo).toByte()
+        }
+    }
+}

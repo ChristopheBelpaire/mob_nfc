@@ -1,0 +1,467 @@
+/* mob_nfc_nif — iOS NFC tier-1 plugin NIF (Objective-C, CoreNFC).
+ *
+ * Both session modes run on a single NFCTagReaderSession rather than the
+ * obvious pairing of NFCNDEFReaderSession for :ndef and NFCTagReaderSession
+ * for :tag. NFCNDEFReaderSession never exposes a tag UID, and the Android side
+ * always reports one — one session type keeps the {:nfc, :tag, _} message
+ * meaning the same thing on both platforms. Every tag CoreNFC hands us
+ * conforms to NFCNDEFTag, so :ndef mode just reads the message off the
+ * connected tag and invalidates.
+ *
+ * Compiled as ObjC (-fobjc-arc) via the plugin objc-NIF path (manifest
+ * lang: :objc). Self-contained: core's send helpers are private statics, so
+ * this ships its own.
+ *
+ * Requires the com.apple.developer.nfc.readersession.formats entitlement with
+ * "TAG"; without it +readingAvailable is NO and every session start reports
+ * :unavailable.
+ */
+#import <CoreNFC/CoreNFC.h>
+#import <Foundation/Foundation.h>
+#include <erl_nif.h>
+
+// ── Message helpers ───────────────────────────────────────────────────────
+static ERL_NIF_TERM nfc_binary(ErlNifEnv *e, NSData *data) {
+    ErlNifBinary bin;
+    enif_alloc_binary(data.length, &bin);
+    if (data.length > 0)
+        memcpy(bin.data, data.bytes, data.length);
+    return enif_make_binary(e, &bin);
+}
+
+static ERL_NIF_TERM nfc_binary_str(ErlNifEnv *e, NSString *s) {
+    return nfc_binary(e, [s dataUsingEncoding:NSUTF8StringEncoding]);
+}
+
+static void nfc_send_closed(ErlNifPid pid) {
+    ErlNifEnv *e = enif_alloc_env();
+    ERL_NIF_TERM msg =
+        enif_make_tuple2(e, enif_make_atom(e, "nfc"), enif_make_atom(e, "session_closed"));
+    enif_send(NULL, &pid, e, msg);
+    enif_free_env(e);
+}
+
+static void nfc_send_error(ErlNifPid pid, const char *reason, NSString *message) {
+    ErlNifEnv *e = enif_alloc_env();
+    ERL_NIF_TERM keys[2] = {enif_make_atom(e, "reason"), enif_make_atom(e, "message")};
+    ERL_NIF_TERM vals[2] = {enif_make_atom(e, reason), nfc_binary_str(e, message ?: @"")};
+    ERL_NIF_TERM map;
+    enif_make_map_from_arrays(e, keys, vals, 2, &map);
+    ERL_NIF_TERM msg =
+        enif_make_tuple3(e, enif_make_atom(e, "nfc"), enif_make_atom(e, "error"), map);
+    enif_send(NULL, &pid, e, msg);
+    enif_free_env(e);
+}
+
+static void nfc_send_response(ErlNifPid pid, NSData *data) {
+    ErlNifEnv *e = enif_alloc_env();
+    ERL_NIF_TERM msg = enif_make_tuple3(e, enif_make_atom(e, "nfc"), enif_make_atom(e, "response"),
+                                        nfc_binary(e, data));
+    enif_send(NULL, &pid, e, msg);
+    enif_free_env(e);
+}
+
+/* ndef == nil means the tag carries no NDEF message. max_transceive is 0 on
+ * iOS: CoreNFC exposes no per-tag transceive limit the way IsoDep does. */
+static void nfc_send_tag(ErlNifPid pid, NSData *identifier, NSArray<NSString *> *tech,
+                         NSData *ndef) {
+    ErlNifEnv *e = enif_alloc_env();
+    ERL_NIF_TERM tech_terms[8];
+    NSUInteger n = MIN(tech.count, (NSUInteger)8);
+    for (NSUInteger i = 0; i < n; i++)
+        tech_terms[i] = nfc_binary_str(e, tech[i]);
+
+    ERL_NIF_TERM keys[4] = {enif_make_atom(e, "id"), enif_make_atom(e, "tech"),
+                            enif_make_atom(e, "ndef"), enif_make_atom(e, "max_transceive")};
+    ERL_NIF_TERM vals[4] = {nfc_binary(e, identifier ?: [NSData data]),
+                            enif_make_list_from_array(e, tech_terms, (unsigned)n),
+                            ndef ? nfc_binary(e, ndef) : enif_make_atom(e, "nil"),
+                            enif_make_int(e, 0)};
+    ERL_NIF_TERM map;
+    enif_make_map_from_arrays(e, keys, vals, 4, &map);
+    ERL_NIF_TERM msg = enif_make_tuple3(e, enif_make_atom(e, "nfc"), enif_make_atom(e, "tag"), map);
+    enif_send(NULL, &pid, e, msg);
+    enif_free_env(e);
+}
+
+// ── NDEF re-serialisation ─────────────────────────────────────────────────
+// CoreNFC hands back a parsed NFCNDEFMessage, Android hands back the raw bytes
+// off the tag. The Elixir side has one decoder (MobNfc.Ndef), so re-encode the
+// parsed form here rather than shipping a second, iOS-shaped record struct.
+API_AVAILABLE(ios(13.0))
+static NSData *nfc_encode_ndef(NFCNDEFMessage *message) {
+    if (!message || message.records.count == 0)
+        return nil;
+    NSMutableData *out = [NSMutableData data];
+    NSUInteger count = message.records.count;
+    for (NSUInteger i = 0; i < count; i++) {
+        NFCNDEFPayload *rec = message.records[i];
+        NSUInteger payload_len = rec.payload.length;
+        NSUInteger id_len = rec.identifier.length;
+        BOOL sr = payload_len < 256;
+
+        uint8_t header = (uint8_t)(rec.typeNameFormat & 0x07);
+        if (i == 0)
+            header |= 0x80; /* MB */
+        if (i == count - 1)
+            header |= 0x40; /* ME */
+        if (sr)
+            header |= 0x10; /* SR */
+        if (id_len > 0)
+            header |= 0x08; /* IL */
+        [out appendBytes:&header length:1];
+
+        uint8_t type_len = (uint8_t)MIN(rec.type.length, (NSUInteger)255);
+        [out appendBytes:&type_len length:1];
+
+        if (sr) {
+            uint8_t len8 = (uint8_t)payload_len;
+            [out appendBytes:&len8 length:1];
+        } else {
+            uint32_t len32 = CFSwapInt32HostToBig((uint32_t)payload_len);
+            [out appendBytes:&len32 length:4];
+        }
+        if (id_len > 0) {
+            uint8_t id8 = (uint8_t)MIN(id_len, (NSUInteger)255);
+            [out appendBytes:&id8 length:1];
+        }
+        [out appendData:rec.type];
+        if (id_len > 0)
+            [out appendData:rec.identifier];
+        [out appendData:rec.payload];
+    }
+    return out;
+}
+
+// ── Session state ─────────────────────────────────────────────────────────
+@interface MobNfcDelegate : NSObject <NFCTagReaderSessionDelegate>
+@property(nonatomic) ErlNifPid pid;
+@property(nonatomic, copy) NSString *mode;
+@end
+
+API_AVAILABLE(ios(13.0))
+static NFCTagReaderSession *g_session = nil;
+static MobNfcDelegate *g_delegate = nil;
+API_AVAILABLE(ios(13.0))
+static id<NFCTag> g_tag = nil;
+
+/* CoreNFC callbacks and the NIFs both touch the globals above — the NIFs from a
+ * BEAM scheduler thread, the callbacks from CoreNFC's own queue. One serial
+ * queue owns them so neither has to reason about the other's thread. */
+static dispatch_queue_t mob_nfc_queue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      q = dispatch_queue_create("dev.mob.nfc", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
+API_AVAILABLE(ios(13.0))
+static NSArray<NSString *> *nfc_tech_names(id<NFCTag> tag) {
+    switch (tag.type) {
+    case NFCTagTypeISO7816Compatible:
+        return @[ @"ISO7816", @"ISO14443" ];
+    case NFCTagTypeMiFare:
+        return @[ @"MiFare", @"ISO14443" ];
+    case NFCTagTypeFeliCa:
+        return @[ @"FeliCa" ];
+    case NFCTagTypeISO15693:
+        return @[ @"ISO15693" ];
+    default:
+        return @[ @"Unknown" ];
+    }
+}
+
+API_AVAILABLE(ios(13.0))
+static NSData *nfc_tag_identifier(id<NFCTag> tag) {
+    if (tag.type == NFCTagTypeMiFare)
+        return [(id<NFCMiFareTag>)tag identifier];
+    if (tag.type == NFCTagTypeISO7816Compatible)
+        return [(id<NFCISO7816Tag>)tag identifier];
+    if (tag.type == NFCTagTypeISO15693)
+        return [(id<NFCISO15693Tag>)tag identifier];
+    if (tag.type == NFCTagTypeFeliCa)
+        return [(id<NFCFeliCaTag>)tag currentIDm];
+    return [NSData data];
+}
+
+/* Tear down whatever is live. Runs on mob_nfc_queue. */
+API_AVAILABLE(ios(13.0))
+static void nfc_teardown(NSString *invalidate_message) {
+    g_tag = nil;
+    if (g_session) {
+        if (invalidate_message.length > 0)
+            [g_session invalidateSessionWithErrorMessage:invalidate_message];
+        else
+            [g_session invalidateSession];
+        g_session = nil;
+    }
+    g_delegate = nil;
+}
+
+@implementation MobNfcDelegate
+
+- (void)tagReaderSessionDidBecomeActive:(NFCTagReaderSession *)session {
+    (void)session;
+}
+
+- (void)tagReaderSession:(NFCTagReaderSession *)session
+    didInvalidateWithError:(NSError *)error {
+    (void)session;
+    ErlNifPid pid = self.pid;
+    dispatch_async(mob_nfc_queue(), ^{
+      g_tag = nil;
+      g_session = nil;
+      g_delegate = nil;
+      /* A user cancel and a 60 s expiry both arrive here. Neither is a fault
+       * the caller can act on differently from "the session ended", so both
+       * report session_closed; a genuine read failure has already sent its own
+       * {:nfc, :error, _} before invalidating. */
+      nfc_send_closed(pid);
+    });
+}
+
+- (void)tagReaderSession:(NFCTagReaderSession *)session
+           didDetectTags:(NSArray<__kindof id<NFCTag>> *)tags {
+    id<NFCTag> tag = tags.firstObject;
+    if (!tag) {
+        return;
+    }
+    ErlNifPid pid = self.pid;
+    BOOL ndef_mode = [self.mode isEqualToString:@"ndef"];
+
+    [session connectToTag:tag
+        completionHandler:^(NSError *_Nullable error) {
+          if (error) {
+              nfc_send_error(pid, "tag_lost", error.localizedDescription);
+              dispatch_async(mob_nfc_queue(), ^{
+                nfc_teardown(@"Could not connect to tag");
+              });
+              return;
+          }
+
+          NSData *identifier = nfc_tag_identifier(tag);
+          NSArray<NSString *> *tech = nfc_tech_names(tag);
+
+          if (!ndef_mode) {
+              dispatch_async(mob_nfc_queue(), ^{
+                g_tag = tag;
+              });
+              nfc_send_tag(pid, identifier, tech, nil);
+              return;
+          }
+
+          id<NFCNDEFTag> ndef_tag = (id<NFCNDEFTag>)tag;
+          [ndef_tag readNDEFWithCompletionHandler:^(NFCNDEFMessage *_Nullable message,
+                                                    NSError *_Nullable read_error) {
+            /* An unformatted tag fails the read; the caller still gets its id
+             * and tech list with ndef: nil, matching the Android bridge. */
+            NSData *bytes = read_error ? nil : nfc_encode_ndef(message);
+            nfc_send_tag(pid, identifier, tech, bytes);
+            dispatch_async(mob_nfc_queue(), ^{
+              nfc_teardown(nil);
+            });
+          }];
+        }];
+}
+
+@end
+
+// ── NIFs ──────────────────────────────────────────────────────────────────
+static ERL_NIF_TERM nif_nfc_available(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    (void)argv;
+    if (@available(iOS 13.0, *)) {
+        /* +readingAvailable is NO both on a device without the NFC radio and on
+         * one whose app is missing the reader-session entitlement — CoreNFC
+         * draws no distinction, and there is no user-facing NFC switch on iOS,
+         * so :disabled is never reported here. */
+        return enif_make_atom(env, NFCTagReaderSession.readingAvailable ? "ok" : "unavailable");
+    }
+    return enif_make_atom(env, "unavailable");
+}
+
+static ERL_NIF_TERM nif_nfc_start_session(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary json;
+    if (!enif_inspect_binary(env, argv[0], &json) &&
+        !enif_inspect_iolist_as_binary(env, argv[0], &json))
+        return enif_make_badarg(env);
+
+    ErlNifPid pid;
+    enif_self(env, &pid);
+
+    NSData *data = [NSData dataWithBytes:json.data length:json.size];
+    NSDictionary *opts = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    NSString *mode = opts[@"mode"] ?: @"ndef";
+    NSString *message = opts[@"message"] ?: @"";
+    double timeout_ms = [opts[@"timeout_ms"] doubleValue];
+
+    if (@available(iOS 13.0, *)) {
+        if (!NFCTagReaderSession.readingAvailable) {
+            nfc_send_error(pid, "unavailable",
+                           @"NFC tag reading is unavailable — check the device and the "
+                           @"com.apple.developer.nfc.readersession.formats entitlement");
+            return enif_make_atom(env, "ok");
+        }
+        dispatch_async(mob_nfc_queue(), ^{
+          nfc_teardown(nil);
+          MobNfcDelegate *delegate = [[MobNfcDelegate alloc] init];
+          delegate.pid = pid;
+          delegate.mode = mode;
+          /* .iso14443 covers MIFARE and ISO 7816 applets; the other two make
+           * the same session work for FeliCa and vicinity tags at no cost. */
+          NFCTagReaderSession *session = [[NFCTagReaderSession alloc]
+              initWithPollingOption:NFCPollingISO14443 | NFCPollingISO18092 |
+                                    NFCPollingISO15693
+                           delegate:delegate
+                              queue:nil];
+          if (!session) {
+              nfc_send_error(pid, "unavailable", @"could not create an NFC reader session");
+              return;
+          }
+          if (message.length > 0)
+              session.alertMessage = message;
+          g_delegate = delegate;
+          g_session = session;
+          [session beginSession];
+
+          if (timeout_ms > 0) {
+              dispatch_after(
+                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout_ms * NSEC_PER_MSEC)),
+                  mob_nfc_queue(), ^{
+                    /* Only fires while still hunting: an open :tag conversation
+                     * has g_tag set and must not be cut off mid-exchange. */
+                    if (g_session == session && g_tag == nil) {
+                        nfc_send_error(pid, "timeout", @"no tag presented");
+                        nfc_teardown(@"No tag found");
+                    }
+                  });
+          }
+        });
+        return enif_make_atom(env, "ok");
+    }
+    nfc_send_error(pid, "unavailable", @"CoreNFC requires iOS 13 or later");
+    return enif_make_atom(env, "ok");
+}
+
+static ERL_NIF_TERM nif_nfc_stop_session(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    (void)argv;
+    if (@available(iOS 13.0, *)) {
+        dispatch_async(mob_nfc_queue(), ^{
+          /* No session_closed here: invalidateSession triggers the delegate's
+           * didInvalidateWithError, which sends it. */
+          nfc_teardown(nil);
+        });
+    }
+    return enif_make_atom(env, "ok");
+}
+
+/* Hex in (see mob_nfc_nif.erl for why), raw bytes out. */
+static NSData *nfc_decode_hex(ErlNifBinary hex) {
+    if (hex.size % 2 != 0)
+        return nil;
+    NSMutableData *out = [NSMutableData dataWithLength:hex.size / 2];
+    uint8_t *bytes = out.mutableBytes;
+    for (size_t i = 0; i < hex.size / 2; i++) {
+        int hi = 0, lo = 0;
+        for (int half = 0; half < 2; half++) {
+            uint8_t c = hex.data[i * 2 + half];
+            int v;
+            if (c >= '0' && c <= '9')
+                v = c - '0';
+            else if (c >= 'A' && c <= 'F')
+                v = c - 'A' + 10;
+            else if (c >= 'a' && c <= 'f')
+                v = c - 'a' + 10;
+            else
+                return nil;
+            if (half == 0)
+                hi = v;
+            else
+                lo = v;
+        }
+        bytes[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return out;
+}
+
+static ERL_NIF_TERM nif_nfc_transceive(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary hex;
+    if (!enif_inspect_binary(env, argv[0], &hex) &&
+        !enif_inspect_iolist_as_binary(env, argv[0], &hex))
+        return enif_make_badarg(env);
+
+    ErlNifPid pid;
+    enif_self(env, &pid);
+    NSData *apdu = nfc_decode_hex(hex);
+    if (!apdu) {
+        nfc_send_error(pid, "badarg", @"APDU is not valid base16");
+        return enif_make_atom(env, "ok");
+    }
+
+    if (@available(iOS 13.0, *)) {
+        dispatch_async(mob_nfc_queue(), ^{
+          id<NFCTag> tag = g_tag;
+          if (!tag) {
+              nfc_send_error(pid, "no_tag",
+                             @"no connected tag — start a :tag session and wait for "
+                             @"{:nfc, :tag, _}");
+              return;
+          }
+          if (tag.type == NFCTagTypeMiFare) {
+              /* Raw passthrough. NTAG 424 DNA / DESFire arrive here, and their
+               * native command set is not always a well-formed ISO 7816 APDU —
+               * sendMiFareCommand does not try to parse it. */
+              [(id<NFCMiFareTag>)tag
+                  sendMiFareCommand:apdu
+                  completionHandler:^(NSData *_Nonnull response, NSError *_Nullable error) {
+                    if (error)
+                        nfc_send_error(pid, "tag_lost", error.localizedDescription);
+                    else
+                        nfc_send_response(pid, response);
+                  }];
+              return;
+          }
+          if (tag.type == NFCTagTypeISO7816Compatible) {
+              NFCISO7816APDU *parsed = [[NFCISO7816APDU alloc] initWithData:apdu];
+              if (!parsed) {
+                  nfc_send_error(pid, "badarg", @"not a well-formed ISO 7816 APDU");
+                  return;
+              }
+              [(id<NFCISO7816Tag>)tag
+                  sendCommandAPDU:parsed
+                completionHandler:^(NSData *_Nonnull response, uint8_t sw1, uint8_t sw2,
+                                    NSError *_Nullable error) {
+                  if (error) {
+                      nfc_send_error(pid, "tag_lost", error.localizedDescription);
+                      return;
+                  }
+                  /* Re-attach SW1SW2: the caller gets one binary here and on
+                   * Android, where IsoDep never splits them off. */
+                  NSMutableData *full = [NSMutableData dataWithData:response];
+                  [full appendBytes:&sw1 length:1];
+                  [full appendBytes:&sw2 length:1];
+                  nfc_send_response(pid, full);
+                }];
+              return;
+          }
+          nfc_send_error(pid, "unsupported_tag",
+                         @"connected tag supports neither MiFare nor ISO 7816 commands");
+        });
+    }
+    return enif_make_atom(env, "ok");
+}
+
+// ── Registration ──────────────────────────────────────────────────────────
+static ErlNifFunc nif_funcs[] = {
+    {"nfc_available", 0, nif_nfc_available, 0},
+    {"nfc_start_session", 1, nif_nfc_start_session, 0},
+    {"nfc_stop_session", 0, nif_nfc_stop_session, 0},
+    {"nfc_transceive", 1, nif_nfc_transceive, 0},
+};
+
+ERL_NIF_INIT(mob_nfc_nif, nif_funcs, NULL, NULL, NULL, NULL)

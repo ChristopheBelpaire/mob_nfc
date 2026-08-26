@@ -1,0 +1,173 @@
+defmodule MobNfc do
+  @moduledoc """
+  NFC tag reading and raw APDU exchange — a Mob plugin.
+
+  Two session modes, both driven from a `Mob.Screen`:
+
+    * `:ndef` — read the NDEF message off a tag and stop. Cheapest path, and
+      the only one that works on an NDEF-formatted tag with no ISO-DEP applet.
+    * `:tag` — keep the tag connected so `transceive/2` can run an APDU
+      conversation against it (ISO-DEP / ISO 7816). Needed for anything
+      cryptographic: NTAG 424 DNA authentication, DESFire, a JavaCard applet.
+
+  Everything is asynchronous — a NIF must never block a scheduler, and both
+  platforms are callback-driven anyway. Results arrive as messages to the
+  process that started the session:
+
+      handle_info({:nfc, :tag, %{id: binary, tech: [String.t()], ndef: binary | nil,
+                                 max_transceive: non_neg_integer()}}, socket)
+      handle_info({:nfc, :response, binary}, socket)   # APDU reply, SW1SW2 included
+      handle_info({:nfc, :error, %{reason: atom, message: binary}}, socket)
+      handle_info({:nfc, :session_closed}, socket)
+
+  ## Reading a tag
+
+      def handle_info({:tap, :scan}, socket) do
+        {:noreply, MobNfc.start_session(socket, mode: :ndef, message: "Hold your phone near the tag")}
+      end
+
+      def handle_info({:nfc, :tag, %{ndef: ndef}}, socket) when is_binary(ndef) do
+        {:ok, records} = MobNfc.Ndef.decode(ndef)
+        {:noreply, Mob.Socket.assign(socket, values: Enum.map(records, &MobNfc.Ndef.value/1))}
+      end
+
+  ## Talking to an applet
+
+      socket = MobNfc.start_session(socket, mode: :tag)
+
+      def handle_info({:nfc, :tag, _info}, socket) do
+        # SELECT by AID
+        {:noreply, MobNfc.transceive(socket, <<0x00, 0xA4, 0x04, 0x00, 0x07, 0xD2, 0x76, 0x00,
+                                               0x00, 0x85, 0x01, 0x01, 0x00>>)}
+      end
+
+      def handle_info({:nfc, :response, <<data::binary-size(byte_size(resp) - 2), 0x90, 0x00>> = resp}, socket) do
+        ...
+      end
+
+  The response binary is the applet's reply with its two status bytes still
+  attached — splitting them off is left to the caller, since a partial-read
+  status like `61xx` or `91AF` is meaningful and stripping it would lose it.
+
+  ## Platform notes
+
+  iOS needs the Near Field Communication Tag Reading capability on the App ID
+  and the matching entitlement in `ios/<app>.entitlements`; `:tag` mode against
+  an ISO 7816 applet additionally needs the AIDs you SELECT listed under
+  `com.apple.developer.nfc.readersession.iso7816.select-identifiers` in
+  `Info.plist` — iOS never hands the session a tag whose AID is absent. Android
+  needs no runtime permission, but reader mode is bound to the foreground
+  Activity: a session started while backgrounded delivers nothing.
+
+  On iOS the OS draws its own scan sheet for the duration of the session; on
+  Android there is no system UI, so the app must show its own prompt.
+  """
+
+  @default_message "Hold your phone near the NFC tag"
+
+  @doc """
+  Whether NFC can be used right now.
+
+  Returns `:ok`, `{:error, :unavailable}` when the device has no NFC hardware
+  (or, on iOS, when the entitlement is missing), or `{:error, :disabled}` when
+  the hardware is present but switched off in system settings — a distinction
+  worth surfacing, since only the second one the user can fix.
+  """
+  @spec available?() :: :ok | {:error, :unavailable | :disabled}
+  def available? do
+    case :mob_nfc_nif.nfc_available() do
+      :ok -> :ok
+      other -> {:error, other}
+    end
+  end
+
+  @doc """
+  Start a reader session. Tag results are delivered to the **calling process**,
+  so call this from a `Mob.Screen` callback.
+
+  ## Options
+
+    * `:mode` — `:ndef` (default) reads the NDEF message and closes the
+      session; `:tag` keeps the tag connected for `transceive/2`.
+    * `:message` — prompt shown in the iOS scan sheet. Ignored on Android,
+      which has no system scan UI.
+    * `:timeout_ms` — close the session after this long with no tag
+      (default `20_000`, `0` to never time out). iOS caps a session at 60 s
+      regardless.
+
+  Returns the socket immediately. Only one session is active at a time —
+  starting a second replaces the first.
+  """
+  @spec start_session(Mob.Socket.t(), keyword()) :: Mob.Socket.t()
+  def start_session(socket, opts \\ []) do
+    :mob_nfc_nif.nfc_start_session(:json.encode(session_opts(opts)))
+    socket
+  end
+
+  @doc """
+  Build the option map passed to `nfc_start_session/1`. Pure function exposed
+  so tests can pin the defaults and serialisation without a device.
+  """
+  @spec session_opts(keyword()) :: map()
+  def session_opts(opts) do
+    %{
+      "mode" => opts |> Keyword.get(:mode, :ndef) |> to_string(),
+      "message" => Keyword.get(opts, :message, @default_message),
+      "timeout_ms" => Keyword.get(opts, :timeout_ms, 20_000)
+    }
+  end
+
+  @doc """
+  Close the active session. Safe to call when none is active.
+  """
+  @spec stop_session(Mob.Socket.t()) :: Mob.Socket.t()
+  def stop_session(socket) do
+    :mob_nfc_nif.nfc_stop_session()
+    socket
+  end
+
+  @doc """
+  Send a command APDU to the connected tag; the reply arrives as
+  `{:nfc, :response, binary}`.
+
+  Requires a `:tag` session with a tag already connected — i.e. call it after
+  `{:nfc, :tag, _}` has arrived, not before. Sending with no connected tag
+  delivers `{:nfc, :error, %{reason: :no_tag}}`.
+
+  APDUs longer than the tag's `max_transceive` (reported in the `{:nfc, :tag,
+  _}` message) are rejected by the transport rather than split — chain them
+  yourself if the applet supports it.
+  """
+  @spec transceive(Mob.Socket.t(), binary()) :: Mob.Socket.t()
+  def transceive(socket, apdu) when is_binary(apdu) do
+    :mob_nfc_nif.nfc_transceive(Base.encode16(apdu))
+    socket
+  end
+
+  @doc """
+  `transceive/2` plus a blocking wait for the matching reply.
+
+  Convenient for a multi-step applet conversation (an authenticate exchange is
+  three round trips that only make sense in order), at the cost of blocking the
+  calling process — in a `Mob.Screen` that means the screen renders nothing and
+  handles no taps until the tag replies. Fine inside a short exchange against a
+  tag already connected; reach for `transceive/2` and `handle_info/2` if the UI
+  must stay live.
+
+  Returns `{:error, :timeout}` if no reply arrives in `timeout_ms`, and
+  `{:error, reason}` if the session reports an error while waiting. Other
+  messages stay in the mailbox untouched.
+  """
+  @spec transceive_sync(Mob.Socket.t(), binary(), non_neg_integer()) ::
+          {:ok, binary()} | {:error, atom()}
+  def transceive_sync(socket, apdu, timeout_ms \\ 5_000) when is_binary(apdu) do
+    transceive(socket, apdu)
+
+    receive do
+      {:nfc, :response, reply} -> {:ok, reply}
+      {:nfc, :error, %{reason: reason}} -> {:error, reason}
+    after
+      timeout_ms -> {:error, :timeout}
+    end
+  end
+end
