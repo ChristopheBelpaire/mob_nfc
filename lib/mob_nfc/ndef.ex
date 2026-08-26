@@ -114,7 +114,7 @@ defmodule MobNfc.Ndef do
   defp take(bin, 0), do: {:ok, "", bin}
 
   defp take(bin, n) when byte_size(bin) >= n do
-    <<taken::binary-size(n), rest::binary>> = bin
+    <<taken::binary-size(^n), rest::binary>> = bin
     {:ok, taken, rest}
   end
 
@@ -154,7 +154,7 @@ defmodule MobNfc.Ndef do
 
   def value(%{tnf: :well_known, type: "T", payload: <<_utf16::1, _rfu::1, lang_len::6, rest::binary>>})
       when byte_size(rest) >= lang_len do
-    <<lang::binary-size(lang_len), text::binary>> = rest
+    <<lang::binary-size(^lang_len), text::binary>> = rest
     {:text, text, lang}
   end
 
