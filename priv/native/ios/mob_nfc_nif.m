@@ -146,11 +146,32 @@ static NSData *nfc_encode_ndef(NFCNDEFMessage *message) {
 @property(nonatomic) NSInteger retriesLeft;
 @end
 
+/* :ndef mode runs on NFCNDEFReaderSession instead of the tag session above.
+ *
+ * The tag session was originally used for both modes so that {:nfc, :tag, _}
+ * always carried a UID, which NFCNDEFReaderSession does not hand over. That
+ * cost more than it bought: an EM4425 (em|echo-V, NFC Forum Type 5) that
+ * NFC Tools reads on the same phone was never discovered by a tag session
+ * polling ISO 15693. iOS runs its own discovery sequence for an NDEF session,
+ * and it finds tags the raw ISO 15693 inventory does not.
+ *
+ * The UID is recovered where it can be: the objects an NDEF session hands over
+ * do conform to the concrete tag protocols in practice, so a conformance check
+ * gets the identifier back. It falls back to empty rather than failing. */
+API_AVAILABLE(ios(13.0))
+@interface MobNfcNdefDelegate : NSObject <NFCNDEFReaderSessionDelegate>
+@property(nonatomic) ErlNifPid pid;
+@property(nonatomic) NSInteger retriesLeft;
+@end
+
 static const NSInteger kMobNfcMaxRetries = 3;
 
 API_AVAILABLE(ios(13.0))
 static NFCTagReaderSession *g_session = nil;
 static MobNfcDelegate *g_delegate = nil;
+API_AVAILABLE(ios(13.0))
+static NFCNDEFReaderSession *g_ndef_session = nil;
+static MobNfcNdefDelegate *g_ndef_delegate = nil;
 API_AVAILABLE(ios(13.0))
 static id<NFCTag> g_tag = nil;
 
@@ -225,7 +246,39 @@ static void nfc_teardown(NSString *invalidate_message) {
             [g_session invalidateSession];
         g_session = nil;
     }
+    if (g_ndef_session) {
+        if (invalidate_message.length > 0)
+            [g_ndef_session invalidateSessionWithErrorMessage:invalidate_message];
+        else
+            [g_ndef_session invalidateSession];
+        g_ndef_session = nil;
+    }
     g_delegate = nil;
+    g_ndef_delegate = nil;
+}
+
+/* An NDEF session yields id<NFCNDEFTag>, which carries no identifier. The
+ * concrete objects behind it do implement the technology protocols, so ask. */
+API_AVAILABLE(ios(13.0))
+static NSData *nfc_ndef_tag_identifier(id<NFCNDEFTag> tag) {
+    if ([tag conformsToProtocol:@protocol(NFCISO15693Tag)])
+        return [(id<NFCISO15693Tag>)tag identifier];
+    if ([tag conformsToProtocol:@protocol(NFCMiFareTag)])
+        return [(id<NFCMiFareTag>)tag identifier];
+    if ([tag conformsToProtocol:@protocol(NFCISO7816Tag)])
+        return [(id<NFCISO7816Tag>)tag identifier];
+    return [NSData data];
+}
+
+API_AVAILABLE(ios(13.0))
+static NSArray<NSString *> *nfc_ndef_tech_names(id<NFCNDEFTag> tag) {
+    if ([tag conformsToProtocol:@protocol(NFCISO15693Tag)])
+        return @[ @"ISO15693", @"NDEF" ];
+    if ([tag conformsToProtocol:@protocol(NFCMiFareTag)])
+        return @[ @"MiFare", @"ISO14443", @"NDEF" ];
+    if ([tag conformsToProtocol:@protocol(NFCISO7816Tag)])
+        return @[ @"ISO7816", @"ISO14443", @"NDEF" ];
+    return @[ @"NDEF" ];
 }
 
 @implementation MobNfcDelegate
@@ -354,6 +407,105 @@ static void nfc_teardown(NSString *invalidate_message) {
 
 @end
 
+@implementation MobNfcNdefDelegate
+
+/* Required by the protocol, and never used: implementing didDetectTags: makes
+ * CoreNFC deliver tags rather than already-parsed messages, which is what lets
+ * this report a UID alongside the payload. */
+- (void)readerSession:(NFCNDEFReaderSession *)session
+       didDetectNDEFs:(NSArray<NFCNDEFMessage *> *)messages {
+    (void)session;
+    (void)messages;
+}
+
+- (void)readerSession:(NFCNDEFReaderSession *)session
+        didDetectTags:(NSArray<__kindof id<NFCNDEFTag>> *)tags {
+    id<NFCNDEFTag> tag = tags.firstObject;
+    if (!tag)
+        return;
+    ErlNifPid pid = self.pid;
+    __weak MobNfcNdefDelegate *weak_self = self;
+
+    [session connectToTag:tag
+        completionHandler:^(NSError *_Nullable error) {
+          if (error) {
+              [weak_self retryOrFail:session
+                              reason:"tag_lost"
+                             message:error.localizedDescription];
+              return;
+          }
+
+          NSData *identifier = nfc_ndef_tag_identifier(tag);
+          NSArray<NSString *> *tech = nfc_ndef_tech_names(tag);
+
+          [tag queryNDEFStatusWithCompletionHandler:^(NFCNDEFStatus status, NSUInteger capacity,
+                                                      NSError *_Nullable status_error) {
+            (void)capacity;
+            if (status_error) {
+                [weak_self retryOrFail:session
+                                reason:"tag_lost"
+                               message:status_error.localizedDescription];
+                return;
+            }
+            if (status == NFCNDEFStatusNotSupported) {
+                nfc_send_tag(pid, identifier, tech, nil);
+                dispatch_async(mob_nfc_queue(), ^{
+                  nfc_teardown(nil);
+                });
+                return;
+            }
+            [tag readNDEFWithCompletionHandler:^(NFCNDEFMessage *_Nullable message,
+                                                 NSError *_Nullable read_error) {
+              if (read_error && read_error.code != NFCNdefReaderSessionErrorZeroLengthMessage) {
+                  [weak_self retryOrFail:session
+                                  reason:"tag_lost"
+                                 message:read_error.localizedDescription];
+                  return;
+              }
+              nfc_send_tag(pid, identifier, tech, read_error ? nil : nfc_encode_ndef(message));
+              dispatch_async(mob_nfc_queue(), ^{
+                nfc_teardown(nil);
+              });
+            }];
+          }];
+        }];
+}
+
+- (void)retryOrFail:(NFCNDEFReaderSession *)session
+             reason:(const char *)reason
+            message:(NSString *)message {
+    if (self.retriesLeft > 0) {
+        self.retriesLeft--;
+        session.alertMessage = @"Hold the tag still against the top of the phone";
+        [session restartPolling];
+        return;
+    }
+    nfc_send_error(self.pid, reason, message);
+    dispatch_async(mob_nfc_queue(), ^{
+      nfc_teardown(@"Could not read the tag");
+    });
+}
+
+- (void)readerSession:(NFCNDEFReaderSession *)session
+    didInvalidateWithError:(NSError *)error {
+    (void)session;
+    ErlNifPid pid = self.pid;
+    BOOL ordinary = [error.domain isEqualToString:NFCErrorDomain] &&
+                    (error.code == NFCReaderSessionInvalidationErrorUserCanceled ||
+                     error.code == NFCReaderSessionInvalidationErrorSessionTimeout ||
+                     error.code == NFCReaderSessionInvalidationErrorFirstNDEFTagRead);
+    if (error && !ordinary)
+        nfc_send_error(pid, "session_invalidated", error.localizedDescription);
+
+    dispatch_async(mob_nfc_queue(), ^{
+      g_ndef_session = nil;
+      g_ndef_delegate = nil;
+      nfc_send_closed(pid);
+    });
+}
+
+@end
+
 // ── NIFs ──────────────────────────────────────────────────────────────────
 static ERL_NIF_TERM nif_nfc_available(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
@@ -392,6 +544,42 @@ static ERL_NIF_TERM nif_nfc_start_session(ErlNifEnv *env, int argc, const ERL_NI
                            @"com.apple.developer.nfc.readersession.formats entitlement");
             return enif_make_atom(env, "ok");
         }
+        if ([mode isEqualToString:@"ndef"]) {
+            dispatch_async(mob_nfc_queue(), ^{
+              nfc_teardown(nil);
+              MobNfcNdefDelegate *delegate = [[MobNfcNdefDelegate alloc] init];
+              delegate.pid = pid;
+              delegate.retriesLeft = kMobNfcMaxRetries;
+              /* invalidateAfterFirstRead:NO so a failed read can restartPolling
+               * instead of ending the session under the user's finger. */
+              NFCNDEFReaderSession *session =
+                  [[NFCNDEFReaderSession alloc] initWithDelegate:delegate
+                                                           queue:nil
+                                        invalidateAfterFirstRead:NO];
+              if (!session) {
+                  nfc_send_error(pid, "unavailable", @"could not create an NFC reader session");
+                  return;
+              }
+              if (message.length > 0)
+                  session.alertMessage = message;
+              g_ndef_delegate = delegate;
+              g_ndef_session = session;
+              [session beginSession];
+
+              if (timeout_ms > 0) {
+                  dispatch_after(
+                      dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout_ms * NSEC_PER_MSEC)),
+                      mob_nfc_queue(), ^{
+                        if (g_ndef_session == session) {
+                            nfc_send_error(pid, "timeout", @"no tag presented");
+                            nfc_teardown(@"No tag found");
+                        }
+                      });
+              }
+            });
+            return enif_make_atom(env, "ok");
+        }
+
         dispatch_async(mob_nfc_queue(), ^{
           nfc_teardown(nil);
           MobNfcDelegate *delegate = [[MobNfcDelegate alloc] init];

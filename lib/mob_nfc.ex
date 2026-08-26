@@ -117,6 +117,11 @@ defmodule MobNfc do
       alternates between the technologies it polls, so each one it can skip
       makes the others come round more often. `:iso18092` adds FeliCa.
 
+      **iOS honours this in `:tag` mode only.** An `:ndef` session there runs
+      on `NFCNDEFReaderSession`, whose discovery sequence iOS controls — and
+      which finds tags a raw ISO 15693 inventory misses, which is why `:ndef`
+      uses it. Android honours `:polling` in both modes.
+
       `:iso18092` additionally requires
       `com.apple.developer.nfc.readersession.felica.systemcodes` in the host's
       `Info.plist` with at least one entry — iOS invalidates the session
