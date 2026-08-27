@@ -8,17 +8,29 @@ iOS: CoreNFC `NFCTagReaderSession`. Android: `NfcAdapter` reader mode
 
 ## Platform support
 
+Everything below was exercised on hardware — an iPhone 14 Pro (iOS 26) and a
+Galaxy A51 (Android 13) — except where the table says otherwise.
+
 | Feature | iOS | Android |
 |---|---|---|
-| `start_session/2` `mode: :ndef` | ✅ | ✅ |
-| `start_session/2` `mode: :tag` + `transceive/2` | ✅ MiFare, ISO 7816, ISO 15693 (iOS 14+) | ✅ ISO-DEP, NfcA/B/F/V |
-| Writing a tag (via `transceive/2`) | ✅ | ✅ |
-| `MobNfc.Ndef` encode + decode | ✅ pure Elixir | ✅ pure Elixir |
+| `start_session/2` `mode: :ndef` | ✅ `NFCNDEFReaderSession` | ✅ reader mode + `Ndef` |
+| `start_session/2` `mode: :tag` + `transceive/2` | ✅ MiFare, ISO 15693 | ✅ ISO-DEP, NfcA/B/F/V |
+| `transceive/2` to an ISO 7816 applet | ⚠️ needs AIDs in `Info.plist` (below) | ✅ |
 | Tag UID in `{:nfc, :tag, _}` | ✅ | ✅ |
+| `MobNfc.Ndef` encode + decode | ✅ pure Elixir | ✅ pure Elixir |
+| Writing a tag (via `transceive/2`) | ⏳ never run against a tag | ⏳ never run against a tag |
 | `max_transceive` | ⚠️ always `0` — CoreNFC exposes no limit | ✅ |
 | `available?/0` distinguishes `:disabled` | ⚠️ never — iOS has no NFC switch | ✅ |
+| `:polling` honoured | `:tag` mode only | both modes |
 | High-level `write_ndef/2` helper | ❌ | ❌ |
 | HCE card emulation | ❌ | ❌ |
+
+Tag technology names are reported with Android's spelling on **both**
+platforms, so one technology check works everywhere. iOS files Ultralight,
+Plus and DESFire under a single `NFCTagTypeMiFare`; this plugin reads
+`mifareFamily` and reports `MifareUltralight`, `MiFarePlus`, or `IsoDep` +
+`MiFareDESFire` accordingly. Without that, a DESFire looks like an Ultralight
+and answers a Type 2 READ with `6700`, "wrong length".
 
 ## Installation
 
@@ -28,6 +40,13 @@ iOS: CoreNFC `NFCTagReaderSession`. Android: `NfcAdapter` reader mode
 
 # mob.exs
 config :mob, :plugins, [:mob_nfc]
+```
+
+This plugin is not one of mob's pre-trusted first-party packages, so the build
+refuses it until the host records its signature once:
+
+```
+mix mob.plugin.trust mob_nfc
 ```
 
 The plugin manifest merges `NFCReaderUsageDescription` (iOS) and
@@ -96,6 +115,11 @@ reply arrives, at the cost of a screen that renders nothing while it waits.
 
 ### Writing a tag
 
+> **Unproven.** `Ndef.encode/1` is unit-tested and `transceive/2` is verified
+> in both directions on both platforms, but no write has ever been confirmed
+> against a real tag. The example below is the shape of the thing, not a
+> tested recipe.
+
 `transceive/2` is bidirectional, so writing is a command like any other — build
 the bytes with `MobNfc.Ndef.encode/1` and send whatever your tag understands.
 
@@ -132,20 +156,39 @@ from what is here.
 `reason` is one of `:unavailable`, `:disabled`, `:timeout`, `:no_tag`,
 `:tag_lost`, `:unsupported_tag`, `:session_invalidated`, `:badarg`.
 
-### Detection speed
+### Detection speed, and ISO 15693
+
+*Vicinity* is the standards' own word. ISO/IEC 14443 covers "proximity cards"
+— NTAG, MIFARE, contactless payment — designed for a couple of centimetres and
+a strong, concentrated field. ISO/IEC 15693 covers "vicinity cards" (NFC Forum
+Type 5) — ICODE, EM4425 — designed to be read up to about a metre away by a
+large gate antenna producing a weak, spread-out field.
+
+A phone is the opposite regime: a small antenna and a concentrated field. So a
+vicinity tag, despite its longer nominal range, couples *worse* to a phone than
+a proximity tag does. That is the root of everything in this section.
 
 `start_session/2` polls `[:iso14443, :iso15693]` by default — the two
-technologies that need no extra `Info.plist` key. The reader alternates
-between the technologies it is asked to poll, so narrowing the list is a real
-speed-up: `polling: [:iso14443]` if all your tags are NTAG/MIFARE/DESFire,
-`polling: [:iso15693]` if they are all vicinity tags.
+technologies that need no extra `Info.plist` key.
 
-**For ISO 15693 this is not a micro-optimisation.** Vicinity tags couple far
-more weakly to an iPhone than ISO 14443 ones, and sharing the duty cycle with
-a second technology can be the difference between a tag that reads on contact
-and one that takes a dozen attempts. If your tags are ISO 15693, poll it
-alone. The bundled demo screen has a selector so you can compare the three
-settings against your own tags.
+**For ISO 15693 this is not a tuning knob, it decides whether the tag is found
+at all.** The reader alternates between the technologies it is asked to poll,
+so each extra one halves how often the others come round. A vicinity tag
+couples far more weakly than an ISO 14443 one, and on an iPhone an EM4425
+(em|echo-V) went from *never discovered* to *discovered reliably* purely by
+dropping ISO 14443 from a `:tag` session:
+
+```elixir
+MobNfc.start_session(socket, mode: :tag, polling: [:iso15693])
+```
+
+Narrow it whenever you know what your tags are. The default stays broad
+because a library cannot know, and a default that silently cannot see a whole
+family of tags reads as broken hardware rather than as a slower default.
+
+Note the platform asymmetry: on iOS `:polling` applies to `:tag` sessions
+only, because an `:ndef` session runs on `NFCNDEFReaderSession`, whose
+discovery iOS schedules itself. Android honours it in both modes.
 
 `:iso18092` (FeliCa) also needs
 `com.apple.developer.nfc.readersession.felica.systemcodes` in the host's
@@ -153,22 +196,39 @@ settings against your own tags.
 before it starts polling and the scan sheet never appears — asking for FeliCa
 speculatively breaks every scan.
 
+### Reading a tag that carries no NDEF
+
+A tag whose technology list contains `NdefFormatable` but not `Ndef` has no
+NDEF message on it: `ndef` comes back `nil`, and no amount of retrying will
+change that. Its contents, if any, are in raw memory blocks — reach them with
+`mode: :tag` and `transceive/2`.
+
 ## Limits
 
-- **No high-level write helper.** Writing works through `transceive/2` (see
-  above), but you drive the tag's command set yourself — there is no
-  `write_ndef/2` that formats a virgin tag or writes its Capability Container.
+- **Writing has never been run against a real tag.** `MobNfc.Ndef.encode/1` is
+  unit-tested and `transceive/2` is verified in both directions on both
+  platforms, so the pieces are there — but no write has been confirmed on
+  hardware. Treat it as unproven.
+- **No high-level write helper.** There is no `write_ndef/2` that formats a
+  virgin tag or writes its Capability Container; you drive the tag's own
+  command set.
 - **No host card emulation.** HCE needs a `<service>` fragment in the host
-  `AndroidManifest.xml` that a plugin manifest cannot contribute, and it has no
+  `AndroidManifest.xml` that a plugin manifest cannot contribute, and has no
   iOS counterpart at all.
 - **Chunked NDEF records are not reassembled.** `MobNfc.Ndef.decode/1` returns
   `{:error, :chunked_unsupported}` rather than silently concatenating them.
 - **Android reader mode is bound to the foreground Activity.** A session
-  started while the app is backgrounded delivers nothing, and backgrounding
-  mid-session stops delivery until the app returns.
-- **iOS caps a session at 60 s** regardless of `:timeout_ms`, and shows its own
-  scan sheet for the duration. Android shows no system UI — the app must
-  prompt.
+  started while the app is backgrounded delivers nothing.
+- **Android keeps the reader enabled for 2.5 s after a session closes.**
+  Reader mode is what suppresses Android's own tag dispatch; releasing it while
+  the tag is still present hands it to the platform, which opens a browser on
+  any URI record.
+- **iOS caps a session at 60 s** regardless of `:timeout_ms`, and draws its own
+  scan sheet. Android shows no system UI — the app must prompt.
+- **NFC hardware differs sharply between phones.** A Galaxy S9 failed to
+  communicate with ISO 15693 tags at the controller level (`NfcService: TAG
+  ERROR, PROTOCOL: 64`) that a Galaxy A51 reads without trouble. When a tag
+  will not read on one device, try another before suspecting the code.
 
 ## License
 

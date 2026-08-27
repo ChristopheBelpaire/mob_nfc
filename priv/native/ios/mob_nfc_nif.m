@@ -206,13 +206,35 @@ static NFCPollingOption nfc_polling_option(NSArray *names) {
     return option == 0 ? NFCPollingISO14443 : option;
 }
 
+/* iOS files Ultralight, Plus, DESFire and NTAG 424 under one tag type,
+ * NFCTagTypeMiFare, even though they answer to completely different command
+ * sets — a Type 2 READ to a DESFire comes back 6700, "wrong length". Android
+ * distinguishes them in its tech list, so a caller written against Android's
+ * names would silently pick the wrong command here. NFCMiFareTag knows the
+ * family; report it, using Android's spelling so the same tech check works on
+ * both platforms. A DESFire is listed as "IsoDep" for the same reason: that is
+ * what Android calls it, and it is what the tag actually speaks. */
+API_AVAILABLE(ios(13.0))
+static NSArray<NSString *> *nfc_mifare_tech_names(id<NFCMiFareTag> tag) {
+    switch (tag.mifareFamily) {
+    case NFCMiFareUltralight:
+        return @[ @"MifareUltralight", @"MiFare", @"ISO14443" ];
+    case NFCMiFareDESFire:
+        return @[ @"IsoDep", @"MiFareDESFire", @"MiFare", @"ISO14443" ];
+    case NFCMiFarePlus:
+        return @[ @"MiFarePlus", @"MiFare", @"ISO14443" ];
+    default:
+        return @[ @"MiFare", @"ISO14443" ];
+    }
+}
+
 API_AVAILABLE(ios(13.0))
 static NSArray<NSString *> *nfc_tech_names(id<NFCTag> tag) {
     switch (tag.type) {
     case NFCTagTypeISO7816Compatible:
         return @[ @"ISO7816", @"ISO14443" ];
     case NFCTagTypeMiFare:
-        return @[ @"MiFare", @"ISO14443" ];
+        return nfc_mifare_tech_names((id<NFCMiFareTag>)tag);
     case NFCTagTypeFeliCa:
         return @[ @"FeliCa" ];
     case NFCTagTypeISO15693:
@@ -275,7 +297,7 @@ static NSArray<NSString *> *nfc_ndef_tech_names(id<NFCNDEFTag> tag) {
     if ([tag conformsToProtocol:@protocol(NFCISO15693Tag)])
         return @[ @"ISO15693", @"NDEF" ];
     if ([tag conformsToProtocol:@protocol(NFCMiFareTag)])
-        return @[ @"MiFare", @"ISO14443", @"NDEF" ];
+        return [nfc_mifare_tech_names((id<NFCMiFareTag>)tag) arrayByAddingObject:@"NDEF"];
     if ([tag conformsToProtocol:@protocol(NFCISO7816Tag)])
         return @[ @"ISO7816", @"ISO14443", @"NDEF" ];
     return @[ @"NDEF" ];
