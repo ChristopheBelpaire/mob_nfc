@@ -216,7 +216,10 @@ object MobNfcBridge : io.mob.plugin.MobActivityAware {
             }
         io.execute {
             try {
-                nativeDeliverResponse(pid, open.transceive(apdu))
+                Log.i(TAG, "transceive -> ${hexApdu} via ${open.name}")
+                val reply = open.transceive(apdu)
+                Log.i(TAG, "transceive <- ${reply.size} bytes")
+                nativeDeliverResponse(pid, reply)
             } catch (e: IOException) {
                 // Tag left the field mid-exchange, or the applet dropped the
                 // connection. The session is dead either way.
@@ -262,6 +265,7 @@ object MobNfcBridge : io.mob.plugin.MobActivityAware {
             }
             transport = open
             cancelTimeout()
+            Log.i(TAG, "tag connected: transport=${open.name} maxTransceive=${open.maxTransceiveLength}")
             nativeDeliverTag(pid, tag.id, tech, ByteArray(0), open.maxTransceiveLength)
             return
         }

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The demo screen has a Raw command button: it opens a `:tag` session and sends
+  one read-only identify command chosen from the tag's technology list — ISO
+  15693 Get System Information, an ISO 7816 SELECT, or a Type 2 READ — then
+  shows the raw reply in hex. There is no universal command, so the probe can
+  only be picked once the tag has announced what it is.
+
 - Android: keep reader mode enabled for a moment after an `:ndef` session
   closes. Reader mode is what suppresses Android's own tag dispatch, and
   disabling it the instant the first read completed handed the still-present

@@ -66,6 +66,53 @@ defmodule MobNfc.DemoScreenTest do
     assert text(view) =~ "UID: 0102"
   end
 
+  describe "raw command probe" do
+    defp probe_view(tech) do
+      MobNfc.DemoScreen
+      |> mount_screen()
+      |> render_info({:tap, :probe})
+      |> render_info({:nfc, :tag, %{id: <<1, 2>>, tech: tech, ndef: nil, max_transceive: 253}})
+    end
+
+    test "sends Get System Information to an ISO 15693 tag" do
+      view = probe_view(["NfcV", "Ndef"])
+      assert text(view) =~ "ISO 15693 Get System Information"
+      assert text(view) =~ "022B"
+    end
+
+    test "sends a SELECT to an ISO-DEP tag" do
+      view = probe_view(["IsoDep", "NfcA"])
+      assert text(view) =~ "SELECT NDEF application"
+      assert text(view) =~ "00A4040007D2760000850101"
+    end
+
+    test "sends a Type 2 READ to an NTAG" do
+      view = probe_view(["NfcA", "MifareUltralight"])
+      assert text(view) =~ "Type 2 READ page 0"
+      assert text(view) =~ "3000"
+    end
+
+    test "says so when no probe fits the technology" do
+      view = probe_view(["NfcF"])
+      assert text(view) =~ "No probe command known for NfcF"
+    end
+
+    test "shows the response in hex" do
+      view =
+        ["NfcV"]
+        |> probe_view()
+        |> render_info({:nfc, :response, <<0x00, 0x0F, 0xAB>>})
+
+      assert text(view) =~ "Response: 3 bytes"
+      assert text(view) =~ "000FAB"
+    end
+
+    test "a probe does not take the NDEF path" do
+      view = probe_view(["NfcV", "Ndef"])
+      refute text(view) =~ "no NDEF message"
+    end
+  end
+
   test "surfaces a session error" do
     message = {:nfc, :error, %{reason: :timeout, message: "no tag presented"}}
     view = MobNfc.DemoScreen |> mount_screen() |> render_info(message)
