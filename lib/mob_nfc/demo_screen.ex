@@ -54,7 +54,22 @@ defmodule MobNfc.DemoScreen do
     """
   end
 
-  defp probe_text(nil), do: "Raw command: sends one command chosen from the tag's technology"
+  # Narrowed from whatever the last Scan tag saw, because on a :tag session the
+  # reader alternates between the technologies it polls — and an ISO 15693 tag
+  # with marginal coupling does not survive losing half its cycles. On an
+  # iPhone this is the difference between an EM4425 being found and never
+  # being found at all, not a marginal speed-up.
+  defp probe_polling(tech) do
+    cond do
+      "NfcV" in tech or "ISO15693" in tech -> [:iso15693]
+      tech == [] -> [:iso14443, :iso15693]
+      true -> [:iso14443]
+    end
+  end
+
+  defp probe_text(nil),
+    do: "Raw command: scan first, then this polls only that tag's technology"
+
   defp probe_text(text), do: text
 
   # transceive/2 speaks whatever the tag speaks — there is no universal command,
@@ -123,7 +138,11 @@ defmodule MobNfc.DemoScreen do
   def handle_info({:tap, :probe}, socket) do
     {:noreply,
      socket
-     |> MobNfc.start_session(mode: :tag, message: "Hold your phone near the tag")
+     |> MobNfc.start_session(
+       mode: :tag,
+       message: "Hold your phone near the tag",
+       polling: probe_polling(socket.assigns.tech)
+     )
      |> Mob.Socket.assign(
        status: "Waiting for a tag…",
        records: [],
