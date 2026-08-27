@@ -16,7 +16,8 @@ defmodule MobNfc.DemoScreen do
        tag_id: nil,
        tech: [],
        failed?: false,
-       probe: nil
+       probe: nil,
+       mode: :ndef
      )}
   end
 
@@ -113,7 +114,9 @@ defmodule MobNfc.DemoScreen do
        records: [],
        tag_id: nil,
        tech: [],
-       failed?: false
+       failed?: false,
+       probe: nil,
+       mode: :ndef
      )}
   end
 
@@ -127,13 +130,19 @@ defmodule MobNfc.DemoScreen do
        tag_id: nil,
        tech: [],
        failed?: false,
-       probe: "Waiting for a tag to send a command to…"
+       probe: "Waiting for a tag to send a command to…",
+       mode: :tag
      )}
   end
 
   # A :tag session was opened by the Raw command button; the tag is connected
   # and waiting, so send it something. An :ndef session gets the NDEF path.
-  def handle_info({:nfc, :tag, %{id: id, tech: tech}}, socket) when socket.assigns.probe != nil do
+  #
+  # This branches on :mode, set alongside each start_session call — NOT on a
+  # display field like :probe. Deducing the mode from leftover output meant one
+  # Raw command left every later Scan tag transceiving into an :ndef session,
+  # which has no connected tag, forever after.
+  def handle_info({:nfc, :tag, %{id: id, tech: tech}}, socket) when socket.assigns.mode == :tag do
     socket = Mob.Socket.assign(socket, tag_id: id, tech: tech)
 
     case probe_command(tech) do

@@ -107,6 +107,20 @@ defmodule MobNfc.DemoScreenTest do
       assert text(view) =~ "000FAB"
     end
 
+    test "scanning after a probe goes back to the NDEF path" do
+      # Regression: the mode used to be inferred from the probe output, which
+      # a Scan tag never cleared — so every scan after one Raw command
+      # transceived into an :ndef session and reported :no_tag.
+      view =
+        ["NfcV"]
+        |> probe_view()
+        |> render_info({:tap, :scan})
+        |> render_info(tag_message([Ndef.uri_record("https://mob.dev")]))
+
+      assert text(view) =~ "https://mob.dev"
+      refute text(view) =~ "Sent:"
+    end
+
     test "a probe does not take the NDEF path" do
       view = probe_view(["NfcV", "Ndef"])
       refute text(view) =~ "no NDEF message"
