@@ -139,6 +139,14 @@ object MobNfcBridge : io.mob.plugin.MobActivityAware {
             } catch (e: org.json.JSONException) {
                 JSONObject()
             }
+        // This object is a JVM singleton and outlives the BEAM: `mix mob.deploy`
+        // without --native restarts the Elixir app but not the Android process,
+        // so state from a session whose owner is long gone is still sitting
+        // here. A stale `transport` was the worst of it — armTimeout only fires
+        // while `transport == null`, so one leftover connection disabled the
+        // timeout permanently. Start from a clean slate instead of trusting it.
+        resetSessionState()
+
         sessionPid = pid
         sessionGen.incrementAndGet()
         sessionMode = opts.optString("mode", "ndef")
@@ -195,6 +203,22 @@ object MobNfcBridge : io.mob.plugin.MobActivityAware {
     @JvmStatic
     fun nfc_stop_session() {
         closeSession(deliverClosed = true)
+    }
+
+    // Drops any connection and pending timer without delivering anything: the
+    // process that would have received it may no longer exist.
+    private fun resetSessionState() {
+        cancelTimeout()
+        transport?.let {
+            try {
+                it.close()
+            } catch (e: IOException) {
+                Log.w(TAG, "stale ${it.name} close failed: ${e.message}")
+            }
+        }
+        if (transport != null) Log.i(TAG, "discarded stale tag connection")
+        transport = null
+        sessionPid = 0L
     }
 
     @JvmStatic
