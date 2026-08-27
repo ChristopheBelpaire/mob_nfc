@@ -1,7 +1,7 @@
 defmodule MobNfc.MixProject do
   use Mix.Project
 
-  @source_url "https://github.com/selinko/mob_nfc"
+  @source_url "https://github.com/ChristopheBelpaire/mob_nfc"
   @version "0.1.0"
 
   def project do
