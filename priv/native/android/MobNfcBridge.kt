@@ -34,6 +34,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 object MobNfcBridge : io.mob.plugin.MobActivityAware {
     private const val TAG = "MobNfc"
@@ -93,6 +94,18 @@ object MobNfcBridge : io.mob.plugin.MobActivityAware {
 
     private var timeoutRunnable: Runnable? = null
 
+    // Reader mode suppresses Android's own tag dispatch while it is enabled.
+    // :ndef mode closes the session on the first read — but the tag is still
+    // against the phone at that moment, so disabling the reader immediately
+    // hands that same tag straight to the platform, which launches a browser
+    // for any URI record. Keep the reader on a moment longer, long enough for
+    // the tag to leave the field.
+    private const val DISPATCH_GRACE_MS = 2_500L
+
+    // Guards the delayed disable above: if a new session starts inside the
+    // grace window, the pending disable must not tear down its reader mode.
+    private val sessionGen = AtomicLong(0L)
+
     @JvmStatic
     fun nfc_available(): String {
         val activity = activityRef?.get() ?: return "unavailable"
@@ -127,6 +140,7 @@ object MobNfcBridge : io.mob.plugin.MobActivityAware {
                 JSONObject()
             }
         sessionPid = pid
+        sessionGen.incrementAndGet()
         sessionMode = opts.optString("mode", "ndef")
         val timeoutMs = opts.optLong("timeout_ms", 20_000L)
 
@@ -336,7 +350,13 @@ object MobNfcBridge : io.mob.plugin.MobActivityAware {
         transport = null
         val activity = activityRef?.get()
         if (activity != null) {
-            mainHandler.post { NfcAdapter.getDefaultAdapter(activity)?.disableReaderMode(activity) }
+            val gen = sessionGen.get()
+            mainHandler.postDelayed({
+                if (sessionGen.get() == gen) {
+                    NfcAdapter.getDefaultAdapter(activity)?.disableReaderMode(activity)
+                    Log.i(TAG, "reader mode disabled")
+                }
+            }, DISPATCH_GRACE_MS)
         }
         if (deliverClosed && pid != 0L) nativeDeliverClosed(pid)
     }

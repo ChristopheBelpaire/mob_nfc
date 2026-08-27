@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Android: keep reader mode enabled for a moment after an `:ndef` session
+  closes. Reader mode is what suppresses Android's own tag dispatch, and
+  disabling it the instant the first read completed handed the still-present
+  tag straight back to the platform, which opened a browser on any URI record.
+
 - iOS reads NDEF through `NFCNDEFReaderSession`. Using `NFCTagReaderSession`
   for both modes — so every `{:nfc, :tag, _}` carried a UID — meant an EM4425
   (em|echo-V, NFC Forum Type 5) that NFC Tools reads on the same phone was
