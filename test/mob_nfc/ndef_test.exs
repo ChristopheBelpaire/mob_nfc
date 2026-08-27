@@ -164,7 +164,7 @@ defmodule MobNfc.NdefTest do
       records = [
         %{tnf: :well_known, type: "U", id: "", payload: <<0x04, "mob.dev">>},
         %{tnf: :mime_media, type: "application/json", id: "meta", payload: "{}"},
-        %{tnf: :external, type: "selinko.com:seal", id: "", payload: :binary.copy(<<7>>, 400)}
+        %{tnf: :external, type: "example.com:seal", id: "", payload: :binary.copy(<<7>>, 400)}
       ]
 
       {:ok, bytes} = Ndef.encode(records)
@@ -172,12 +172,12 @@ defmodule MobNfc.NdefTest do
     end
 
     test "for records built by the constructors" do
-      records = [Ndef.uri_record("https://selinko.com/p/42"), Ndef.text_record("bonjour", "fr")]
+      records = [Ndef.uri_record("https://example.com/p/42"), Ndef.text_record("bonjour", "fr")]
       {:ok, bytes} = Ndef.encode(records)
       assert {:ok, decoded} = Ndef.decode(bytes)
 
       assert Enum.map(decoded, &Ndef.value/1) == [
-               {:uri, "https://selinko.com/p/42"},
+               {:uri, "https://example.com/p/42"},
                {:text, "bonjour", "fr"}
              ]
     end

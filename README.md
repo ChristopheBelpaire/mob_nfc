@@ -124,7 +124,7 @@ reply arrives, at the cost of a screen that renders nothing while it waits.
 the bytes with `MobNfc.Ndef.encode/1` and send whatever your tag understands.
 
 ```elixir
-{:ok, message} = MobNfc.Ndef.encode([MobNfc.Ndef.uri_record("https://selinko.com/p/42")])
+{:ok, message} = MobNfc.Ndef.encode([MobNfc.Ndef.uri_record("https://example.com/p/42")])
 
 # Type 2 tag (NTAG213/215/216): the message goes in a 0x03 TLV terminated by
 # 0xFE, written 4 bytes at a time from page 4 with the 0xA2 WRITE command.

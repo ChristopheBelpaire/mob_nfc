@@ -43,7 +43,7 @@ defmodule MobNfc.DemoScreenTest do
 
   test "renders every record of a multi-record tag" do
     records = [
-      Ndef.uri_record("https://selinko.com/p/42"),
+      Ndef.uri_record("https://example.com/p/42"),
       Ndef.text_record("Bouteille 42", "fr"),
       %{tnf: :mime_media, type: "application/json", id: "", payload: ~s({"lot":7})}
     ]
@@ -51,7 +51,7 @@ defmodule MobNfc.DemoScreenTest do
     view = MobNfc.DemoScreen |> mount_screen() |> render_info(tag_message(records))
     rendered = text(view)
 
-    assert rendered =~ "https://selinko.com/p/42"
+    assert rendered =~ "https://example.com/p/42"
     assert rendered =~ "Bouteille 42 (fr)"
     assert rendered =~ "application/json, 9 bytes"
     assert rendered =~ "Read 3 record(s)"
